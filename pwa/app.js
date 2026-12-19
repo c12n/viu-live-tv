@@ -625,6 +625,25 @@ async function playChannel(channel) {
     $("player-error").classList.remove("hidden");
   }
 }
+async function toggleFullscreen() {
+  const video = $("video");
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+    } else if ($("player-stage").requestFullscreen) {
+      await $("player-stage").requestFullscreen();
+    } else if (video.webkitEnterFullscreen) {
+      video.webkitEnterFullscreen();
+    } else if (video.requestFullscreen) {
+      await video.requestFullscreen();
+    } else {
+      toast("Full screen is not available in this browser");
+    }
+  } catch (e) {
+    if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+    else toast("Full screen could not start");
+  }
+}
 function leavePlayer() {
   stopPlayback();
   clearSleepTimer();
@@ -755,6 +774,7 @@ function init() {
   $("settings-back").addEventListener("click", () => show("main-view"));
   $("sign-out").addEventListener("click", () => signOut(true));
 
+  $("player-fullscreen").addEventListener("click", toggleFullscreen);
   $("player-back").addEventListener("click", leavePlayer);
   $("player-error-back").addEventListener("click", leavePlayer);
   $("player-retry").addEventListener("click", () => {
@@ -844,9 +864,7 @@ function init() {
   document.addEventListener("keydown", (event) => {
     if ($("player-view").classList.contains("hidden")) return;
     if (event.key === "Escape") leavePlayer();
-    if (event.key.toLowerCase() === "f" && $("video").requestFullscreen) {
-      $("video").requestFullscreen().catch(() => {});
-    }
+    if (event.key.toLowerCase() === "f") toggleFullscreen();
     if (event.key.toLowerCase() === "l") $("player-last").click();
     if (event.key.toLowerCase() === "m") $("video").muted = !$("video").muted;
   });
