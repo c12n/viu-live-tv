@@ -219,7 +219,10 @@ def token_ok(token):
         text = data.decode("utf-8", "replace").strip().lstrip("\ufeff")
         if status == 200 and text.startswith("{"):
             parsed = json.loads(text)
-            ok = "error" in parsed and str(parsed.get("error")) == "0"
+            # checkservice success shape is {"message1","message2","message3"}
+            # with NO error key (verified live 2026-10-26); failure is
+            # {"error":"4",...}. Accept either documented success shape.
+            ok = str(parsed.get("error")) == "0" or "message1" in parsed
             cache_put(key, ok)  # definitive answer only
             return ok
     except Exception:
