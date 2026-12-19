@@ -943,9 +943,30 @@ function init() {
   });
 
   document.addEventListener("keydown", (event) => {
+    const backKeys = ["BrowserBack", "GoBack", "XF86Back", "Escape"];
+    const backCodes = [4, 27, 461, 10009];
+    const isBack = backKeys.includes(event.key) || backCodes.includes(event.keyCode);
+    if (isBack) {
+      if (fullscreenElement()) {
+        event.preventDefault();
+        toggleFullscreen();
+        return;
+      }
+      if (!$("player-view").classList.contains("hidden")) {
+        event.preventDefault();
+        leavePlayer();
+        return;
+      }
+      if (!$("guide-view").classList.contains("hidden") ||
+          !$("settings-view").classList.contains("hidden")) {
+        event.preventDefault();
+        show("main-view");
+        return;
+      }
+      return;
+    }
     if ($("player-view").classList.contains("hidden")) return;
     showOverlayButtons();
-    if (event.key === "Escape") leavePlayer();
     if (event.key.toLowerCase() === "f") toggleFullscreen();
     if (event.key.toLowerCase() === "l") $("player-last").click();
     if (event.key.toLowerCase() === "m") $("video").muted = !$("video").muted;
