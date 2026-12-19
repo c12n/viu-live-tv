@@ -66,6 +66,15 @@ def cache_put(key, value):
         _cache[key] = (time.time(), value)
 
 
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Re-validate every redirect target (SSRF guard for stream proxy)."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not public_host(newurl):
+            raise urllib.error.HTTPError(
+                newurl, 403, "redirect to non-public host blocked", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch(url, method="GET", body=None, timeout=30):
     req = urllib.request.Request(url, data=body, method=method)
     req.add_header("User-Agent", USER_AGENT)
@@ -84,7 +93,6 @@ def token_ok(token):
     cached = cache_get(key, 300)
     if cached is not None:
         return cached
-    ok = False
     try:
         status, _ct, data = fetch(
             API_BASE + "/api/4/checkservice/" + urllib.parse.quote(token, safe="")
@@ -93,10 +101,11 @@ def token_ok(token):
         if status == 200 and text.startswith("{"):
             parsed = json.loads(text)
             ok = str(parsed.get("error", "0")) == "0"
+            cache_put(key, ok)  # definitive answer only
+            return ok
     except Exception:
-        ok = False
-    cache_put(key, ok)
-    return ok
+        pass  # transient failure: do not cache a lockout
+    return False
 
 
 def public_host(url):
@@ -108,11 +117,15 @@ def public_host(url):
         infos = socket.getaddrinfo(parts.hostname, None)
         blocked = [ipaddress.ip_network(cidr) for cidr in (
             "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
-            "169.254.0.0/16", "0.0.0.0/8", "::1/128", "fc00::/7",
-            "fe80::/10",
+            "169.254.0.0/16", "0.0.0.0/8", "100.64.0.0/10",
+            "192.0.0.0/24", "198.51.100.0/24", "203.0.113.0/24",
+            "::1/128", "::/128", "fc00::/7", "fe80::/10",
         )]
         for info in infos:
             ip = ipaddress.ip_address(info[4][0])
+            mapped = getattr(ip, "ipv4_mapped", None)
+            if mapped is not None:
+                ip = mapped
             if any(ip in net for net in blocked if ip.version == net.version):
                 return False
         return True
@@ -145,6 +158,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache)
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
+        if content_type.startswith("text/") or "json" in content_type \
+                or "javascript" in content_type:
+            self.send_header("Vary", "Accept-Encoding")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -203,17 +219,18 @@ class Handler(BaseHTTPRequestHandler):
                                method="POST", body=self.read_body())
             elif path == "/proxy/tags":
                 token = q("token")
-                url = API_BASE + "/epg_tags.php?token=" + token
+                url = API_BASE + "/epg_tags.php?token=" + urllib.parse.quote(token, safe="")
                 key = "tags:" + hashlib.sha256(token.encode()).hexdigest()
                 self.proxy_api(url, cache_ttl=300, cache_key=key)
             elif path == "/proxy/epg":
                 token = q("token")
                 tag = q("tag")
-                url = API_BASE + "/epgjson.php?token=" + token
+                url = API_BASE + "/epgjson.php?token=" + urllib.parse.quote(token, safe="")
                 if tag:
                     url += "&tag=" + urllib.parse.quote(tag, safe="")
                 key = "epg:" + hashlib.sha256((token + "|" + tag).encode()).hexdigest()
-                self.proxy_api(url, cache_ttl=300, cache_key=key)
+                ttl = 0 if tag.upper() == "FAVORITES" else 300
+                self.proxy_api(url, cache_ttl=ttl, cache_key=key)
             elif path == "/proxy/account":
                 token = q("token")
                 self.proxy_api(API_BASE + "/api/4/accountinfo/"
@@ -261,14 +278,19 @@ class Handler(BaseHTTPRequestHandler):
         range_header = self.headers.get("Range")
         if range_header:
             req.add_header("Range", range_header)
+        opener = urllib.request.build_opener(_SafeRedirect)
         try:
-            resp = urllib.request.urlopen(req, timeout=30)
+            resp = opener.open(req, timeout=30)
         except urllib.error.HTTPError as exc:
             self.send_json(exc.code, {"error": "stream fetch failed"})
             return
         except Exception as exc:
             self.send_json(502, {"error": "stream fetch failed",
                                  "message": str(exc)[:200]})
+            return
+        if not public_host(resp.geturl()):
+            resp.close()
+            self.send_json(403, {"error": "stream host blocked"})
             return
         final_url = resp.geturl()
         content_type = resp.headers.get_content_type() or ""
@@ -277,7 +299,8 @@ class Handler(BaseHTTPRequestHandler):
             or urllib.parse.urlsplit(final_url).path.lower().endswith(".m3u8")
         )
         if is_playlist:
-            text = resp.read().decode("utf-8", "replace")
+            with resp:
+                text = resp.read().decode("utf-8", "replace")
             rewritten = self.rewrite_playlist(text, final_url, token)
             self.send_bytes(200, rewritten,
                             "application/vnd.apple.mpegurl")
@@ -292,12 +315,19 @@ class Handler(BaseHTTPRequestHandler):
         if content_range:
             self.send_header("Content-Range", content_range)
         self.send_header("Cache-Control", "no-store")
+        if not length:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            self.wfile.write(chunk)
+        if self.command == "HEAD":
+            resp.close()
+            return
+        with resp:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
 
     def rewrite_playlist(self, text, base_url, token):
         def proxied(uri):
@@ -325,7 +355,7 @@ class Handler(BaseHTTPRequestHandler):
             path = "/index.html"
         rel = urllib.parse.unquote(path).lstrip("/")
         full = os.path.normpath(os.path.join(ROOT, rel))
-        if not full.startswith(ROOT) or not os.path.isfile(full):
+        if os.path.commonpath([ROOT, full]) != ROOT or not os.path.isfile(full):
             # SPA fallback for app routes, 404 for asset-looking paths.
             if "." in os.path.basename(rel):
                 self.send_json(404, {"error": "not found"})

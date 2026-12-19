@@ -32,7 +32,11 @@ const state = {
   streamUrl: null,
   hls: null,
   sleepTimer: null,
-  loading: false
+  loading: false,
+  playSeq: 0,
+  retryTimer: null,
+  isLeaving: false,
+  lastFullscreenExit: 0
 };
 
 const settings = {
@@ -57,6 +61,8 @@ function decodeEntities(text) {
 let toastTimer = null;
 function toast(message) {
   const el = $("toast");
+  const host = document.fullscreenElement || document.webkitFullscreenElement || $("app");
+  if (el.parentElement !== host) host.appendChild(el);
   el.textContent = message;
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
@@ -89,15 +95,12 @@ function parseEpgDate(raw, tz) {
 }
 function tzOffsetMinutes(tz) {
   if (!tz) return null;
-  let s = String(tz).toUpperCase().replace("GMT", "").replace("UTC", "").trim();
+  const s = String(tz).toUpperCase().replace("GMT", "").replace("UTC", "").trim();
   if (!s) return 0;
-  const sign = s[0] === "-" ? -1 : 1;
-  if (s[0] !== "+" && s[0] !== "-") return null;
-  s = s.slice(1).replace(":", "");
-  if (!/^\d+$/.test(s)) return null;
-  const hours = s.length <= 2 ? parseInt(s, 10) : parseInt(s.slice(0, 2), 10);
-  const minutes = s.length <= 2 ? 0 : parseInt(s.slice(2), 10);
-  return sign * (hours * 60 + minutes);
+  const m = s.match(/^([+-])(\d{1,2})(?::?(\d{2}))?$/);
+  if (!m) return null;
+  const sign = m[1] === "-" ? -1 : 1;
+  return sign * (parseInt(m[2], 10) * 60 + parseInt(m[3] || "0", 10));
 }
 function fmtTime(date) {
   if (!date) return "";
@@ -125,7 +128,7 @@ function nowProgramme(channel, at) {
   const now = at || new Date();
   const live = channel.schedule.find((p) => p.start && p.end && now >= p.start && now < p.end);
   if (live) return live;
-  const started = channel.schedule.filter((p) => p.start && p.start <= now);
+  const started = channel.schedule.filter((p) => p.start && !p.end && p.start <= now);
   return started.length ? started[started.length - 1] : null;
 }
 function nextProgramme(channel, at) {
@@ -192,7 +195,7 @@ async function loadAccount() {
 function premiumActive(account) {
   if (!account) return false;
   if (String(account.Your_Premium_Status || "").toUpperCase() === "ACTIVE") return true;
-  const expiry = account.Premium_Expires_on ? new Date(account.Premium_Expires_on) : null;
+  const expiry = account.Premium_Expires_on ? parseEpgDate(account.Premium_Expires_on) : null;
   return !!(expiry && !Number.isNaN(expiry.getTime()) && expiry > new Date());
 }
 
@@ -211,7 +214,7 @@ async function loadChannels() {
   state.channels = Array.from(byId.values()).sort((a, b) =>
     (a.num == null ? 1e9 : a.num) - (b.num == null ? 1e9 : b.num) ||
     a.name.localeCompare(b.name));
-  reconcileFavorites();
+  await reconcileFavorites();
 }
 
 async function reconcileFavorites() {
@@ -223,6 +226,7 @@ async function reconcileFavorites() {
         if (id) state.favorites.add(id);
       }
       saveFavorites();
+      renderList();
     }
   } catch (e) { /* local favorites still work */ }
 }
@@ -275,7 +279,8 @@ function visibleChannels() {
   } else if (state.category === "ALL") {
     list = state.channels;
   } else {
-    list = state.channels.filter((c) => categorySet(c).has(state.category));
+    list = state.channels.filter((c) => categorySet(c).has(
+      state.category.trim().toUpperCase().replace(/\s+/g, "_")));
   }
   if (query) {
     list = list.filter((c) =>
@@ -296,7 +301,8 @@ function renderCategories() {
   const seen = new Set(base.map((b) => b.param));
   const rest = state.tags.filter((t) => !seen.has(t.param.toUpperCase()));
   bar.innerHTML = base.concat(rest).map((t) =>
-    '<button type="button" role="tab" class="cat-chip' +
+    '<button type="button" role="tab" aria-selected="' +
+    (state.category === t.param) + '" class="cat-chip' +
     (state.category === t.param ? " active" : "") +
     '" data-cat="' + esc(t.param) + '">' + esc(t.name) + "</button>"
   ).join("");
@@ -389,28 +395,23 @@ function renderList() {
   }
   wrap.innerHTML = list.map((c) => {
     const next = nextProgramme(c);
-    return '<div class="channel-row" data-row="' + c.id + '" role="button" tabindex="0">' +
-      (c.icon ? '<img class="logo" src="' + esc(c.icon) + '" alt="" loading="lazy">' : '<img class="logo" alt="">') +
+    return '<div class="channel-row" data-row="' + c.id + '">' +
+      '<button type="button" class="channel-play" data-play="' + c.id + '" aria-label="Play ' + esc(c.name) + '">' +
+      (c.icon ? '<img class="logo" src="' + esc(c.icon) + '" alt="" loading="lazy">' : '<span class="logo logo-fallback" aria-hidden="true"></span>') +
       '<div class="channel-main"><div class="channel-name">' + esc(c.name) + "</div>" +
       '<div class="channel-now">' + esc(nowText(c)) + "</div>" +
       (next ? '<div class="channel-next">Next: ' + esc(next.name) + " at " + fmtTime(next.start) + "</div>" : "") +
       progressHtml(c) + "</div>" +
-      '<span class="ends">' + esc(endsText(c)) + "</span>" +
+      '<span class="ends">' + esc(endsText(c)) + "</span></button>" +
       '<button type="button" class="fav-btn' + (state.favorites.has(c.id) ? " on" : "") +
-      '" data-fav="' + c.id + '" aria-label="Toggle favorite">' +
+      '" data-fav="' + c.id + '" aria-pressed="' + state.favorites.has(c.id) +
+      '" aria-label="Favorite ' + esc(c.name) + '">' +
       (state.favorites.has(c.id) ? "★" : "☆") + "</button></div>";
   }).join("");
-  wrap.querySelectorAll("[data-row]").forEach((row) => {
-    const open = () => {
-      const channel = channelById(Number(row.dataset.row));
+  wrap.querySelectorAll("[data-play]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const channel = channelById(Number(btn.dataset.play));
       if (channel) playChannel(channel);
-    };
-    row.addEventListener("click", (event) => {
-      if (event.target.closest("[data-fav]")) return;
-      open();
-    });
-    row.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); }
     });
   });
   wrap.querySelectorAll("[data-fav]").forEach((btn) => {
@@ -448,6 +449,7 @@ async function refreshGuide(announce) {
       toast(state.channels.length.toLocaleString() + " channels loaded");
     }
   } catch (err) {
+    if (seq !== state.playSeq) return;
     if (err.expired) {
       signOut(false);
       showLogin("Your Viu session has expired. Sign in again.");
@@ -471,7 +473,7 @@ function renderGuide() {
     const progs = c.schedule.filter((p) => p.start && p.end && p.end > start && p.start < end);
     const blocks = progs.map((p) => {
       const left = Math.max(0, (p.start - start) / windowMs * 100);
-      const width = Math.max(2, (Math.min(p.end, end) - Math.max(p.start, start)) / windowMs * 100);
+      const width = Math.min(100 - left, Math.max(2, (Math.min(p.end, end) - Math.max(p.start, start)) / windowMs * 100));
       const live = Date.now() >= p.start && Date.now() < p.end;
       return '<button type="button" class="guide-prog' + (live ? " live" : "") +
         '" data-play="' + c.id + '" style="left:' + left.toFixed(2) + "%;width:" +
@@ -525,6 +527,7 @@ function updatePlayerFav() {
   if (!state.current) return;
   $("player-fav").textContent = state.favorites.has(state.current.id)
     ? "★ Favorite" : "☆ Favorite";
+  $("player-fav").setAttribute("aria-pressed", state.favorites.has(state.current.id));
 }
 function proxiedStream(url) {
   return "/proxy/stream?url=" + encodeURIComponent(url) +
@@ -532,12 +535,16 @@ function proxiedStream(url) {
 }
 function stopPlayback() {
   const video = $("video");
+  state.playSeq++;
+  if (state.retryTimer) { clearTimeout(state.retryTimer); state.retryTimer = null; }
   if (state.hls) { state.hls.destroy(); state.hls = null; }
+  video.onerror = null;
+  video.onplaying = null;
   video.pause();
   video.removeAttribute("src");
   video.load();
 }
-function attachStream(url, useProxy, attempt) {
+function attachStream(url, useProxy, attempt, seq) {
   const video = $("video");
   const source = useProxy ? proxiedStream(url) : url;
   if (state.hls) { state.hls.destroy(); state.hls = null; }
@@ -547,12 +554,14 @@ function attachStream(url, useProxy, attempt) {
     settled = true;
     if (!useProxy) {
       $("player-loading-text").textContent = "Trying the stream proxy...";
-      attachStream(url, true, attempt);
+      attachStream(url, true, attempt, seq);
     } else if (attempt < 3) {
       $("player-loading-text").textContent =
         "Reconnecting (" + (attempt + 1) + " of 3)...";
-      setTimeout(() => {
-        if (state.current) attachStream(url, true, attempt + 1);
+      state.retryTimer = setTimeout(() => {
+        if (state.current && seq === state.playSeq) {
+          attachStream(url, true, attempt + 1, seq);
+        }
       }, [2000, 5000, 10000][attempt]);
     } else {
       $("player-loading").classList.add("hidden");
@@ -563,13 +572,15 @@ function attachStream(url, useProxy, attempt) {
   };
   video.onerror = () => fail("This channel could not be played right now.");
   video.onplaying = () => {
-    settled = true;
+    settled = false; /* later drops must reconnect too */
+    attempt = 0;
     $("player-loading").classList.add("hidden");
     $("player-error").classList.add("hidden");
   };
-  if (video.canPlayType("application/vnd.apple.mpegurl")) {
+  const isSafari = /^((?!chrome|chromium|android).)*safari/i.test(navigator.userAgent);
+  if (isSafari && video.canPlayType("application/vnd.apple.mpegurl")) {
     video.src = source;
-    video.play().catch(() => { /* user can press play */ });
+    video.play().catch(() => { $("player-loading").classList.add("hidden"); });
   } else if (window.Hls && Hls.isSupported()) {
     const hls = new Hls({ liveSyncDurationCount: 3, maxBufferLength: 30 });
     state.hls = hls;
@@ -578,9 +589,17 @@ function attachStream(url, useProxy, attempt) {
     });
     hls.loadSource(source);
     hls.attachMedia(video);
-    hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+    hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {
+      $("player-loading").classList.add("hidden");
+    }));
+  } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+    video.src = source;
+    video.play().catch(() => { $("player-loading").classList.add("hidden"); });
   } else {
-    fail("This browser cannot play live HLS streams.");
+    settled = true;
+    $("player-loading").classList.add("hidden");
+    $("player-error-text").textContent = "This browser cannot play live HLS streams.";
+    $("player-error").classList.remove("hidden");
   }
 }
 async function playChannel(channel) {
@@ -588,6 +607,7 @@ async function playChannel(channel) {
     state.lastChannelId = state.current.id;
   }
   state.current = channel;
+  const seq = ++state.playSeq;
   recordRecent(channel);
   if ($("player-view").classList.contains("hidden")) {
     try { history.pushState({ viuView: "player" }, ""); } catch (e) {}
@@ -599,9 +619,13 @@ async function playChannel(channel) {
   $("player-loading").classList.remove("hidden");
   $("player-loading-text").textContent = "Loading " + channel.name + "...";
   $("audio-only").classList.add("hidden");
+  $("player-audio").textContent = "Audio Only";
+  $("audio-logo").classList.toggle("hidden", !channel.icon);
+  if (channel.icon) $("audio-logo").src = channel.icon;
   $("video").classList.remove("hidden");
   try {
     const links = await api("/proxy/links/" + channel.id + "?" + tokenQuery());
+    if (seq !== state.playSeq) return; /* switched or left meanwhile */
     const url = links.live_link || links.link || links.url || links.stream_url;
     if (!url || (links.error && String(links.error) !== "0")) {
       throw new Error(links.message || "No playable link for this channel.");
@@ -617,7 +641,7 @@ async function playChannel(channel) {
       }
     }
     const needsProxy = settings.alwaysProxy || url.startsWith("http://");
-    attachStream(url, needsProxy, 0);
+    attachStream(url, needsProxy, 0, seq);
   } catch (err) {
     if (err.expired) {
       signOut(false);
@@ -669,12 +693,20 @@ async function toggleFullscreen() {
       screen.orientation.lock("landscape").catch(() => {});
     }
   } catch (e) {
-    if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
-    else toast("Full screen could not start");
+    try {
+      if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+      else toast("Full screen could not start");
+    } catch (e2) { toast("Full screen could not start"); }
   }
 }
 function syncFullscreenButton() {
   const active = !!fullscreenElement();
+  if (!active) {
+    state.lastFullscreenExit = Date.now();
+    if (screen.orientation && screen.orientation.unlock) {
+      try { screen.orientation.unlock(); } catch (e) {}
+    }
+  }
   const btn = $("player-fullscreen");
   btn.setAttribute("aria-label", active ? "Exit full screen" : "Full screen");
   btn.title = active ? "Exit full screen" : "Full screen";
@@ -692,10 +724,14 @@ function showOverlayButtons() {
   overlayTimer = setTimeout(hideOverlayButtons, 3000);
 }
 function hideOverlayButtons() {
+  if ($("player-view").classList.contains("hidden")) return;
   const video = $("video");
   const focused = document.activeElement;
-  if (video.paused || focused === $("player-fullscreen") ||
-      focused === $("player-back-overlay") ||
+  const focusVisible = focused && focused.matches &&
+    focused.matches(":focus-visible");
+  if (video.paused ||
+      (focusVisible && (focused === $("player-fullscreen") ||
+        focused === $("player-back-overlay"))) ||
       !$("player-loading").classList.contains("hidden") ||
       !$("player-error").classList.contains("hidden")) {
     overlayTimer = setTimeout(hideOverlayButtons, 3000);
@@ -704,6 +740,8 @@ function hideOverlayButtons() {
   $("player-stage").classList.add("controls-hidden");
 }
 function leavePlayer() {
+  if (state.isLeaving) return;
+  state.isLeaving = true;
   if (history.state && history.state.viuView === "player") {
     history.back(); /* popstate handler finishes the job */
     return;
@@ -711,7 +749,11 @@ function leavePlayer() {
   finishLeavePlayer();
 }
 function finishLeavePlayer() {
+  state.isLeaving = false;
+  clearTimeout(overlayTimer);
+  if (fullscreenElement()) toggleFullscreen();
   stopPlayback();
+  state.current = null;
   clearSleepTimer();
   show("main-view");
   renderList();
@@ -740,6 +782,21 @@ function showLogin(error) {
 }
 function signOut(announce) {
   stopPlayback();
+  clearSleepTimer();
+  clearTimeout(overlayTimer);
+  state.current = null;
+  state.lastChannelId = null;
+  state.streamUrl = null;
+  state.search = "";
+  $("search").value = "";
+  state.favorites = new Set();
+  state.favOrder = [];
+  state.recents = [];
+  state.recentAt = {};
+  store.remove("favorites");
+  store.remove("fav_order");
+  store.remove("recents");
+  store.remove("recent_at");
   state.token = null;
   state.account = null;
   state.channels = [];
@@ -834,10 +891,22 @@ function init() {
     }, 180);
   });
   $("refresh-btn").addEventListener("click", () => refreshGuide(true));
-  $("guide-btn").addEventListener("click", () => { renderGuide(); show("guide-view"); });
-  $("guide-back").addEventListener("click", () => show("main-view"));
-  $("settings-btn").addEventListener("click", () => { renderAccount(); show("settings-view"); });
-  $("settings-back").addEventListener("click", () => show("main-view"));
+  $("guide-btn").addEventListener("click", () => {
+    try { history.pushState({ viuView: "guide" }, ""); } catch (e) {}
+    renderGuide(); show("guide-view");
+  });
+  $("guide-back").addEventListener("click", () => {
+    if (history.state && history.state.viuView === "guide") history.back();
+    else show("main-view");
+  });
+  $("settings-btn").addEventListener("click", () => {
+    try { history.pushState({ viuView: "settings" }, ""); } catch (e) {}
+    renderAccount(); show("settings-view");
+  });
+  $("settings-back").addEventListener("click", () => {
+    if (history.state && history.state.viuView === "settings") history.back();
+    else show("main-view");
+  });
   $("sign-out").addEventListener("click", () => signOut(true));
 
   $("player-fullscreen").addEventListener("click", toggleFullscreen);
@@ -847,7 +916,11 @@ function init() {
   $("video").addEventListener("playing", showOverlayButtons);
   $("video").addEventListener("pause", showOverlayButtons);
   $("player-fullscreen-chip").addEventListener("click", toggleFullscreen);
-  $("video").addEventListener("dblclick", toggleFullscreen);
+  $("video").addEventListener("dblclick", (event) => {
+    event.preventDefault();
+    toggleFullscreen();
+  });
+  $("video").addEventListener("webkitendfullscreen", syncFullscreenButton);
   for (const eventName of ["fullscreenchange", "webkitfullscreenchange",
       "mozfullscreenchange", "MSFullscreenChange"]) {
     document.addEventListener(eventName, syncFullscreenButton);
@@ -856,6 +929,8 @@ function init() {
   $("player-back-overlay").addEventListener("click", leavePlayer);
   window.addEventListener("popstate", () => {
     if (!$("player-view").classList.contains("hidden")) finishLeavePlayer();
+    else if (!$("guide-view").classList.contains("hidden") ||
+             !$("settings-view").classList.contains("hidden")) show("main-view");
   });
   $("player-error-back").addEventListener("click", leavePlayer);
   $("player-retry").addEventListener("click", () => {
@@ -945,7 +1020,9 @@ function init() {
   document.addEventListener("keydown", (event) => {
     const backKeys = ["BrowserBack", "GoBack", "XF86Back", "Escape"];
     const backCodes = [4, 27, 461, 10009];
-    const isBack = backKeys.includes(event.key) || backCodes.includes(event.keyCode);
+    let isBack = backKeys.includes(event.key) || backCodes.includes(event.keyCode);
+    if (isBack && event.key === "Escape" &&
+        Date.now() - state.lastFullscreenExit < 300) isBack = false;
     if (isBack) {
       if (fullscreenElement()) {
         event.preventDefault();
@@ -967,6 +1044,8 @@ function init() {
     }
     if ($("player-view").classList.contains("hidden")) return;
     showOverlayButtons();
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)) return;
     if (event.key.toLowerCase() === "f") toggleFullscreen();
     if (event.key.toLowerCase() === "l") $("player-last").click();
     if (event.key.toLowerCase() === "m") $("video").muted = !$("video").muted;

@@ -28,8 +28,9 @@
   color-scheme: light;
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; overflow-x: hidden; max-width: 100%; }
+html, body { margin: 0; padding: 0; overflow-x: hidden; overflow-x: clip; max-width: 100%; }
 body {
+  background-color: var(--bg);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
     Roboto, Helvetica, Arial, sans-serif;
   background:
@@ -170,6 +171,7 @@ button { cursor: pointer; }
   display: flex; align-items: center; gap: 1rem; width: 100%; max-width: 980px;
   margin: 0.4rem auto 0; text-align: left; border-radius: var(--radius);
   padding: 0.9rem 1rem; border: 1px solid var(--glass-border);
+  background: var(--row);
   background: linear-gradient(120deg, color-mix(in srgb, var(--accent) 30%, transparent), var(--row));
 }
 .jump-card img { width: 52px; height: 52px; object-fit: contain; border-radius: 12px; background: rgba(127,127,127,0.12); }
@@ -194,7 +196,8 @@ button { cursor: pointer; }
   border-radius: 10px; padding: 0.45em 0.8em;
 }
 .setting-row input[type="checkbox"] { width: 1.4rem; height: 1.4rem; accent-color: var(--accent); }
-#guide-grid { overflow: auto; padding: 1rem; height: calc(100dvh - 64px); }
+#guide-view { display: flex; flex-direction: column; height: 100dvh; }
+#guide-grid { overflow: auto; flex: 1; min-height: 0; padding: 1rem; padding-bottom: calc(1rem + env(safe-area-inset-bottom)); }
 .guide-row { display: flex; align-items: stretch; gap: 0.6rem; margin-bottom: 0.6rem; }
 .guide-chan {
   flex: 0 0 170px; display: flex; align-items: center; gap: 0.6rem;
@@ -202,19 +205,19 @@ button { cursor: pointer; }
   border-radius: 14px; padding: 0.6rem 0.8rem; text-align: left; font-weight: 600;
 }
 .guide-chan img { width: 36px; height: 36px; object-fit: contain; border-radius: 8px; background: rgba(127,127,127,0.12); }
-.guide-track { position: relative; flex: 1; min-width: 720px; background: var(--row); border-radius: 14px; border: 1px solid var(--glass-border); }
+.guide-track { position: relative; flex: 1; min-width: 720px; overflow: hidden; background: var(--row); border-radius: 14px; border: 1px solid var(--glass-border); }
 .guide-prog {
   position: absolute; top: 6px; bottom: 6px; overflow: hidden;
   background: var(--input); border: 1px solid var(--glass-border);
   border-radius: 10px; padding: 0.35rem 0.6rem; font-size: 0.85em; text-align: left;
 }
-.guide-prog.live { background: color-mix(in srgb, var(--accent) 34%, transparent); }
+.guide-prog.live { background: var(--input); background: color-mix(in srgb, var(--accent) 34%, transparent); }
 .guide-prog .t { color: var(--muted); display: block; font-size: 0.85em; }
 
 /* Player */
 #player-view { display: flex; flex-direction: column; height: 100dvh; background: #000; }
-#player-stage { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; }
-#video { width: 100%; height: 100%; max-height: 100%; background: #000; }
+#player-stage { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; grid-template: minmax(0, 1fr) / minmax(0, 1fr); overflow: hidden; }
+#video { width: 100%; height: 100%; max-height: 100%; min-width: 0; min-height: 0; object-fit: contain; background: #000; }
 #player-fullscreen, #player-back-overlay {
   position: absolute; top: calc(0.9rem + env(safe-area-inset-top));
   z-index: 6;
@@ -242,7 +245,7 @@ button { cursor: pointer; }
 #player-stage:-moz-full-screen { background: #000; width: 100%; height: 100%; }
 #player-stage:fullscreen #video, #player-stage:-webkit-full-screen #video,
 #player-stage:-moz-full-screen #video { width: 100%; height: 100%; }
-#audio-only { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1rem; color: #fff; background: #0b0b10; }
+#audio-only { position: absolute; inset: 0; pointer-events: none; display: grid; place-content: center; justify-items: center; gap: 1rem; color: #fff; background: #0b0b10; }
 #audio-only img { width: 140px; height: 140px; object-fit: contain; border-radius: 24px; background: rgba(255,255,255,0.08); }
 #player-loading, #player-error {
   position: absolute; inset: 0; display: grid; place-content: center;
@@ -286,3 +289,22 @@ button { cursor: pointer; }
 img { max-width: 100%; }
 #jump-back, #sports-rail { max-width: 100%; overflow: hidden; }
 .section-title { overflow-wrap: anywhere; }
+
+.guide-chan span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.channel-play {
+  display: flex; align-items: center; gap: 1rem; flex: 1 1 auto; min-width: 0;
+  background: transparent; border: 0; padding: 0; text-align: left; color: inherit;
+}
+.logo-fallback { flex: 0 0 auto; }
+#topbar, .subbar, #category-bar, #content, #player-info {
+  padding-left: max(1rem, env(safe-area-inset-left));
+  padding-right: max(1rem, env(safe-area-inset-right));
+}
+#login-view { padding: calc(1.2rem + env(safe-area-inset-top))
+  max(1.2rem, env(safe-area-inset-right))
+  calc(1.2rem + env(safe-area-inset-bottom))
+  max(1.2rem, env(safe-area-inset-left)); }
+@media (max-height: 540px) {
+  #player-view { height: auto; min-height: 100dvh; overflow-y: auto; }
+  #player-stage { flex: 0 0 auto; height: 62dvh; min-height: 200px; }
+}
