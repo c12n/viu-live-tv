@@ -13,7 +13,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Viu Live TV">
-<link rel="stylesheet" href="/style.css?v=9">
+<link rel="stylesheet" href="/style.css?v=10">
 </head>
 <body>
 <div id="app">
@@ -87,7 +87,7 @@
   <!-- Player -->
   <section id="player-view" class="view hidden">
     <div id="player-stage">
-      <video id="video" playsinline controls></video>
+      <video id="video" controlslist="nofullscreen" playsinline controls></video>
       <button id="player-back-overlay" type="button" aria-label="Back to channels" title="Back to channels">
         <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
       </button>
@@ -202,7 +202,7 @@
 
   <div id="toast" class="hidden" role="status"></div>
 </div>
-<script src="/vendor/hls.min.js?v=9"></script>
-<script src="/app.js?v=9"></script>
+<script src="/vendor/hls.min.js?v=10"></script>
+<script src="/app.js?v=10"></script>
 </body>
 </html>

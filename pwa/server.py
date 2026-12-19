@@ -124,7 +124,8 @@ def public_host(url):
             "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
             "169.254.0.0/16", "0.0.0.0/8", "100.64.0.0/10",
             "192.0.0.0/24", "198.51.100.0/24", "203.0.113.0/24",
-            "::1/128", "::/128", "fc00::/7", "fe80::/10",
+            "::1/128", "::/128", "fc00::/7", "fe80::/10", "64:ff9b::/96",
+            "198.18.0.0/15", "240.0.0.0/4", "255.255.255.255/32",
         )]
         for info in infos:
             ip = ipaddress.ip_address(info[4][0])
@@ -139,7 +140,7 @@ def public_host(url):
 
 
 class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+    protocol_version = "HTTP/1.0"  # no keep-alive: prevents request smuggling
     server_version = "ViuPWA/1.0"
 
     def log_message(self, fmt, *args):
@@ -292,7 +293,7 @@ class Handler(BaseHTTPRequestHandler):
         req = urllib.request.Request(url)
         req.add_header("User-Agent", USER_AGENT)
         range_header = self.headers.get("Range")
-        if range_header:
+        if range_header and not urllib.parse.urlsplit(url).path.lower().endswith((".m3u8", ".m3u")):
             req.add_header("Range", range_header)
         opener = urllib.request.build_opener(_SafeRedirect)
         try:
@@ -315,6 +316,18 @@ class Handler(BaseHTTPRequestHandler):
             "mpegurl" in content_type
             or path_lower.endswith((".m3u8", ".m3u"))
         )
+        if not is_playlist and content_type in ("text/plain", "application/octet-stream", ""):
+            peek = resp.read(16)
+            if peek.lstrip().startswith(b"#EXTM3U"):
+                is_playlist = True
+                rest = resp.read(4 * 1024 * 1024)
+                text = (peek + rest).decode("utf-8", "replace")
+                rewritten = self.rewrite_playlist(text, final_url, token)
+                resp.close()
+                self.send_bytes(200, rewritten, "application/vnd.apple.mpegurl")
+                return
+            # not a playlist: replay peeked bytes in the segment path
+            resp._peeked = peek
         if is_playlist:
             with resp:
                 raw = resp.read(4 * 1024 * 1024 + 1)
@@ -357,6 +370,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             with resp:
+                peeked = getattr(resp, "_peeked", b"")
+                if peeked:
+                    self.wfile.write(peeked)
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:

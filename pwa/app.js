@@ -175,7 +175,9 @@ async function api(path, options) {
   let data = null;
   try { data = JSON.parse(text); } catch (e) { /* plain text */ }
   if (!resp.ok) {
-    throw new Error((data && data.message) || text.trim() || ("Server error " + resp.status));
+    const clean = text.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+    throw new Error((data && data.message) || clean.slice(0, 160) ||
+      ("Server error " + resp.status));
   }
   if (data === null) throw new Error(text.trim() || "Unexpected server response.");
   if (data && !Array.isArray(data) && String(data.error) === "4") {
@@ -247,9 +249,15 @@ async function reconcileFavorites() {
     const server = await api("/proxy/epg?" + tokenQuery() + "&tag=FAVORITES");
     if (gen !== state.sessionGen || favGen !== state.favGen) return;
     if (Array.isArray(server)) {
+      const serverIds = new Set();
       for (const raw of server) {
         const id = Number(raw.stream_id != null ? raw.stream_id : raw.id);
-        if (id) state.favorites.add(id);
+        if (id) serverIds.add(id);
+      }
+      state.favorites = serverIds;
+      state.favOrder = state.favOrder.filter((id) => serverIds.has(id));
+      for (const id of serverIds) {
+        if (!state.favOrder.includes(id)) state.favOrder.push(id);
       }
       saveFavorites();
       renderList();
@@ -319,7 +327,7 @@ function visibleChannels() {
       state.category.trim().toUpperCase().replace(/\s+/g, "_")));
   }
   if (query) {
-    list = list.filter((c) =>
+    list = state.channels.filter((c) =>
       c.name.toLowerCase().includes(query) ||
       nowText(c).toLowerCase().includes(query) ||
       c.schedule.some((p) => p.name.toLowerCase().includes(query)));
@@ -852,6 +860,9 @@ function finishLeavePlayer() {
   clearSleepTimer();
   show("main-view");
   renderList();
+  const row = state.lastChannelId &&
+    document.querySelector('[data-play="' + state.lastChannelId + '"]');
+  if (row) row.focus();
 }
 function clearSleepTimer() {
   if (state.sleepTimer) clearTimeout(state.sleepTimer);
@@ -870,7 +881,8 @@ function showLogin(error) {
     errEl.classList.add("hidden");
   }
   if (state.username) $("login-user").value = state.username;
-  const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
   const standalone = window.matchMedia("(display-mode: standalone)").matches ||
     window.navigator.standalone;
   $("ios-install-note").classList.toggle("hidden", !(isIos && !standalone));
