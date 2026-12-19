@@ -6,14 +6,14 @@
 <title>Viu Live TV</title>
 <meta name="description" content="Live TV for Viu members | full programme guide, favorites, profiles and native playback | unofficial personal-use client by c12n Apps">
 <meta name="theme-color" content="#0b0b10">
-<link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="icons/icon-192.png" type="image/png">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Viu Live TV">
-<link rel="stylesheet" href="style.css?v=8">
+<link rel="stylesheet" href="/style.css?v=9">
 </head>
 <body>
 <div id="app">
@@ -21,7 +21,7 @@
   <!-- Login -->
   <section id="login-view" class="view hidden">
     <div class="login-card glass">
-      <img class="login-icon" src="icons/icon-192.png" alt="Viu Live TV icon">
+      <img class="login-icon" src="/icons/icon-192.png" alt="Viu Live TV icon">
       <h1>Viu Live TV</h1>
       <p class="login-sub">Sign in with your Viu account</p>
       <form id="login-form" autocomplete="on">
@@ -47,7 +47,7 @@
   <section id="main-view" class="view hidden">
     <header id="topbar" class="glass">
       <div class="brand">
-        <img src="icons/icon-192.png" alt="">
+        <img src="/icons/icon-192.png" alt="">
         <span>Viu Live TV</span>
       </div>
       <div class="search-wrap">
@@ -64,7 +64,7 @@
     <div id="category-bar" role="tablist" aria-label="Categories"></div>
 
     <main id="content">
-      <div id="status" class="status hidden"></div>
+      <div id="status" role="status" aria-live="polite" class="status hidden"></div>
       <div id="jump-back" class="hidden"></div>
       <div id="sports-rail" class="hidden"></div>
       <div id="channel-list"></div>
@@ -98,9 +98,9 @@
         <img id="audio-logo" alt="">
         <p>Audio only</p>
       </div>
-      <div id="player-loading" class="hidden"><div class="spinner"></div><p id="player-loading-text">Loading channel</p></div>
+      <div id="player-loading" class="hidden"><div class="spinner"></div><p id="player-loading-text" role="status" aria-live="polite">Loading channel</p></div>
       <div id="player-error" class="hidden">
-        <p id="player-error-text">This channel could not be played.</p>
+        <p id="player-error-text" role="alert">This channel could not be played.</p>
         <div class="row">
           <button id="player-retry" class="primary" type="button">Retry</button>
           <button id="player-error-back" class="ghost" type="button">Back to channels</button>
@@ -202,7 +202,7 @@
 
   <div id="toast" class="hidden" role="status"></div>
 </div>
-<script src="vendor/hls.min.js"></script>
-<script src="app.js?v=8"></script>
+<script src="/vendor/hls.min.js?v=9"></script>
+<script src="/app.js?v=9"></script>
 </body>
 </html>

@@ -36,7 +36,11 @@ const state = {
   playSeq: 0,
   retryTimer: null,
   isLeaving: false,
-  lastFullscreenExit: 0
+  lastFullscreenExit: 0,
+  sessionGen: 0,
+  favGen: 0,
+  sleepPaused: false,
+  searchTimer: null
 };
 
 const settings = {
@@ -78,6 +82,10 @@ function show(viewId) {
 function parseEpgDate(raw, tz) {
   if (!raw) return null;
   const text = String(raw).trim();
+  if (/[+-]\d{2}:?\d{2}$|Z$/i.test(text)) {
+    const parsed = new Date(text);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+  }
   const m = text.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
   if (m) {
     const offset = tzOffsetMinutes(tz);
@@ -114,6 +122,7 @@ function normalizeChannel(raw) {
     start: parseEpgDate(p.timestart || p.start || p.start_time, p.timezone || p.tz),
     end: parseEpgDate(p.timeend || p.end || p.end_time || p.stop, p.timezone || p.tz)
   })) : [];
+  schedule.sort((a, b) => (a.start || 0) - (b.start || 0));
   return {
     id: Number(raw.stream_id != null ? raw.stream_id : raw.id),
     num: raw.num != null ? Number(raw.num) : null,
@@ -150,6 +159,12 @@ function isSports(channel) {
 
 /* ---------- API through the same-origin proxy ---------- */
 async function api(path, options) {
+  options = options || {};
+  options.headers = Object.assign({}, options.headers);
+  if (state.token) options.headers["X-Viu-Token"] = state.token;
+  if (!options.signal && window.AbortSignal && AbortSignal.timeout) {
+    options.signal = AbortSignal.timeout(30000);
+  }
   const resp = await fetch(path, options);
   const text = (await resp.text()).replace(/^\ufeff/, "");
   if (text.trim().toLowerCase() === "expired") {
@@ -163,6 +178,11 @@ async function api(path, options) {
     throw new Error((data && data.message) || text.trim() || ("Server error " + resp.status));
   }
   if (data === null) throw new Error(text.trim() || "Unexpected server response.");
+  if (data && !Array.isArray(data) && String(data.error) === "4") {
+    const err = new Error("Your Viu session has expired. Sign in again.");
+    err.expired = true;
+    throw err;
+  }
   return data;
 }
 const tokenQuery = () => "token=" + encodeURIComponent(state.token || "");
@@ -200,11 +220,14 @@ function premiumActive(account) {
 }
 
 async function loadChannels() {
+  const gen = state.sessionGen;
   const tags = await api("/proxy/tags?" + tokenQuery());
+  if (gen !== state.sessionGen) return;
   state.tags = (Array.isArray(tags) ? tags : [])
     .filter((t) => t && t.parameter_name)
     .map((t) => ({ name: t.displayname || t.parameter_name, param: t.parameter_name }));
   const all = await api("/proxy/epg?" + tokenQuery() + "&tag=ALL");
+  if (gen !== state.sessionGen) return;
   if (!Array.isArray(all) || !all.length) throw new Error("The server returned an empty channel list.");
   const byId = new Map();
   for (const raw of all) {
@@ -218,8 +241,11 @@ async function loadChannels() {
 }
 
 async function reconcileFavorites() {
+  const gen = state.sessionGen;
+  const favGen = state.favGen;
   try {
     const server = await api("/proxy/epg?" + tokenQuery() + "&tag=FAVORITES");
+    if (gen !== state.sessionGen || favGen !== state.favGen) return;
     if (Array.isArray(server)) {
       for (const raw of server) {
         const id = Number(raw.stream_id != null ? raw.stream_id : raw.id);
@@ -235,6 +261,8 @@ function saveFavorites() {
   store.set("fav_order", state.favOrder);
 }
 async function toggleFavorite(channel) {
+  state.favGen++;
+  const gen = state.sessionGen;
   const nowFavorite = !state.favorites.has(channel.id);
   if (nowFavorite) {
     state.favorites.add(channel.id);
@@ -247,13 +275,21 @@ async function toggleFavorite(channel) {
   renderList();
   updatePlayerFav();
   try {
-    await api("/proxy/favorite?" + tokenQuery() + "&action=" + (nowFavorite ? "save" : "remove"), {
+    const data = await api("/proxy/favorite?" + tokenQuery() + "&action=" + (nowFavorite ? "save" : "remove"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ stream_id: channel.id, title_id: 0, title_type: 0 })
     });
+    if (data && data.error != null && String(data.error) !== "0") {
+      toast("Saved on this device. Server sync failed.");
+    }
   } catch (e) {
-    toast("Saved on this device. Server sync failed.");
+    if (e.expired && gen === state.sessionGen) {
+      signOut(false);
+      showLogin("Your Viu session has expired. Sign in again.");
+    } else {
+      toast("Saved on this device. Server sync failed.");
+    }
   }
 }
 
@@ -312,6 +348,8 @@ function renderCategories() {
       renderCategories();
       renderList();
       $("content").scrollTop = 0;
+      const again = bar.querySelector('[data-cat="' + state.category.replace(/"/g, "") + '"]');
+      if (again) again.focus();
     });
   });
 }
@@ -415,9 +453,12 @@ function renderList() {
     });
   });
   wrap.querySelectorAll("[data-fav]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const channel = channelById(Number(btn.dataset.fav));
-      if (channel) toggleFavorite(channel);
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.fav;
+      const channel = channelById(Number(id));
+      if (channel) await toggleFavorite(channel);
+      const again = document.querySelector('[data-fav="' + id + '"]');
+      if (again) again.focus();
     });
   });
 }
@@ -435,11 +476,18 @@ function setStatus(text) {
 
 async function refreshGuide(announce) {
   if (state.loading) return;
+  const gen = state.sessionGen;
   state.loading = true;
   setStatus("Loading channels and programme guide...");
   try {
     await loadAccount();
+    if (gen !== state.sessionGen) return;
     await loadChannels();
+    if (gen !== state.sessionGen) return;
+    if (!["FAVORITES", "RECENT", "ALL"].includes(state.category) &&
+        !state.tags.some((t) => t.param === state.category)) {
+      state.category = "FAVORITES";
+    }
     renderCategories();
     renderList();
     setStatus("");
@@ -449,7 +497,7 @@ async function refreshGuide(announce) {
       toast(state.channels.length.toLocaleString() + " channels loaded");
     }
   } catch (err) {
-    if (seq !== state.playSeq) return;
+    if (gen !== state.sessionGen) return;
     if (err.expired) {
       signOut(false);
       showLogin("Your Viu session has expired. Sign in again.");
@@ -457,18 +505,18 @@ async function refreshGuide(announce) {
       setStatus("Could not load the guide: " + err.message);
     }
   } finally {
-    state.loading = false;
+    if (gen === state.sessionGen) state.loading = false;
   }
 }
 
 /* ---------- guide grid ---------- */
 function renderGuide() {
   const start = new Date();
-  start.setMinutes(0, 0, 0);
+  start.setTime(now.getTime() - 15 * 60000);
   const windowMs = 6 * 3600 * 1000;
   const end = new Date(start.getTime() + windowMs);
   $("guide-clock").textContent = fmtTime(new Date()) + " | next 6 hours";
-  const channels = visibleChannels().slice(0, 120);
+  const channels = visibleChannels();
   $("guide-grid").innerHTML = channels.map((c) => {
     const progs = c.schedule.filter((p) => p.start && p.end && p.end > start && p.start < end);
     const blocks = progs.map((p) => {
@@ -514,12 +562,14 @@ function updatePlayerInfo() {
     : 0;
   $("player-progress").style.width = pct + "%";
   if ("mediaSession" in navigator) {
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: nowText(channel),
-      artist: channel.name,
-      album: "Viu Live TV",
-      artwork: channel.icon ? [{ src: channel.icon }] : []
-    });
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: nowText(channel),
+        artist: channel.name,
+        album: "Viu Live TV",
+        artwork: channel.icon ? [{ src: channel.icon }] : []
+      });
+    } catch (e) { /* bad artwork must not block playback */ }
   }
   updatePlayerFav();
 }
@@ -549,16 +599,36 @@ function attachStream(url, useProxy, attempt, seq) {
   const source = useProxy ? proxiedStream(url) : url;
   if (state.hls) { state.hls.destroy(); state.hls = null; }
   let settled = false;
+  const stallTimer = setTimeout(() => {
+    if (seq === state.playSeq && !state.sleepPaused &&
+        !$("player-loading").classList.contains("hidden")) {
+      fail("The stream took too long to start.");
+    }
+  }, 25000);
   const fail = (message) => {
-    if (settled) return;
+    if (settled || seq !== state.playSeq || state.sleepPaused) return;
     settled = true;
+    clearTimeout(stallTimer);
+    showOverlayButtons();
     if (!useProxy) {
       $("player-loading-text").textContent = "Trying the stream proxy...";
       attachStream(url, true, attempt, seq);
     } else if (attempt < 3) {
       $("player-loading-text").textContent =
         "Reconnecting (" + (attempt + 1) + " of 3)...";
-      state.retryTimer = setTimeout(() => {
+      state.retryTimer = setTimeout(async () => {
+        if (!state.current || seq !== state.playSeq || state.sleepPaused) return;
+        if (attempt === 1) {
+          try {
+            const links = await api("/proxy/links/" + state.current.id + "?" + tokenQuery());
+            const fresh = links.live_link || links.link || links.url || links.stream_url;
+            if (fresh && seq === state.playSeq) {
+              state.streamUrl = fresh;
+              attachStream(fresh, true, attempt + 1, seq);
+              return;
+            }
+          } catch (e) { /* fall through to the old URL */ }
+        }
         if (state.current && seq === state.playSeq) {
           attachStream(url, true, attempt + 1, seq);
         }
@@ -574,13 +644,20 @@ function attachStream(url, useProxy, attempt, seq) {
   video.onplaying = () => {
     settled = false; /* later drops must reconnect too */
     attempt = 0;
+    clearTimeout(stallTimer);
+    if (state.retryTimer) { clearTimeout(state.retryTimer); state.retryTimer = null; }
+    if (state.current && seq === state.playSeq) recordRecent(state.current);
     $("player-loading").classList.add("hidden");
     $("player-error").classList.add("hidden");
   };
   const isSafari = /^((?!chrome|chromium|android).)*safari/i.test(navigator.userAgent);
   if (isSafari && video.canPlayType("application/vnd.apple.mpegurl")) {
     video.src = source;
-    video.play().catch(() => { $("player-loading").classList.add("hidden"); });
+    video.play().catch((err) => {
+      if (seq !== state.playSeq || state.sleepPaused) return;
+      $("player-loading").classList.add("hidden");
+      if (err && err.name === "NotAllowedError") toast("Press play to start the channel");
+    });
   } else if (window.Hls && Hls.isSupported()) {
     const hls = new Hls({ liveSyncDurationCount: 3, maxBufferLength: 30 });
     state.hls = hls;
@@ -589,12 +666,22 @@ function attachStream(url, useProxy, attempt, seq) {
     });
     hls.loadSource(source);
     hls.attachMedia(video);
-    hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {
-      $("player-loading").classList.add("hidden");
-    }));
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (seq === state.playSeq && !state.sleepPaused) {
+        video.play().catch((err) => {
+          if (seq !== state.playSeq) return;
+          $("player-loading").classList.add("hidden");
+          if (err && err.name === "NotAllowedError") toast("Press play to start the channel");
+        });
+      }
+    });
   } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
     video.src = source;
-    video.play().catch(() => { $("player-loading").classList.add("hidden"); });
+    video.play().catch((err) => {
+      if (seq !== state.playSeq || state.sleepPaused) return;
+      $("player-loading").classList.add("hidden");
+      if (err && err.name === "NotAllowedError") toast("Press play to start the channel");
+    });
   } else {
     settled = true;
     $("player-loading").classList.add("hidden");
@@ -605,10 +692,15 @@ function attachStream(url, useProxy, attempt, seq) {
 async function playChannel(channel) {
   if (state.current && state.current.id !== channel.id) {
     state.lastChannelId = state.current.id;
+  } else {
+    const prev = state.recents.find((id) => id !== channel.id);
+    if (prev) state.lastChannelId = prev;
   }
+  stopPlayback();
+  state.streamUrl = null;
+  state.sleepPaused = false;
   state.current = channel;
   const seq = ++state.playSeq;
-  recordRecent(channel);
   if ($("player-view").classList.contains("hidden")) {
     try { history.pushState({ viuView: "player" }, ""); } catch (e) {}
   }
@@ -643,6 +735,7 @@ async function playChannel(channel) {
     const needsProxy = settings.alwaysProxy || url.startsWith("http://");
     attachStream(url, needsProxy, 0, seq);
   } catch (err) {
+    if (seq !== state.playSeq) return;
     if (err.expired) {
       signOut(false);
       showLogin("Your Viu session has expired. Sign in again.");
@@ -658,6 +751,8 @@ async function playChannel(channel) {
    older Android WebViews). iPhone Safari has no element full screen, so
    it falls back to the video element's own full screen. */
 function fullscreenElement() {
+  const video = $("video");
+  if (video && video.webkitDisplayingFullscreen) return video;
   return document.fullscreenElement || document.webkitFullscreenElement ||
     document.mozFullScreenElement || document.msFullscreenElement || null;
 }
@@ -781,6 +876,12 @@ function showLogin(error) {
   $("ios-install-note").classList.toggle("hidden", !(isIos && !standalone));
 }
 function signOut(announce) {
+  state.sessionGen++;
+  state.loading = false;
+  state.category = "FAVORITES";
+  state.tags = [];
+  $("channel-list").innerHTML = "";
+  $("category-bar").innerHTML = "";
   stopPlayback();
   clearSleepTimer();
   clearTimeout(overlayTimer);
@@ -805,6 +906,7 @@ function signOut(announce) {
   showLogin("");
 }
 function enterApp() {
+  state.sessionGen++;
   show("main-view");
   renderCategories();
   refreshGuide(false);
@@ -818,6 +920,8 @@ function applySettings() {
       window.matchMedia("(prefers-color-scheme: dark)").matches);
   root.dataset.theme = dark ? "dark" : "light";
   root.style.setProperty("--accent", settings.accent);
+  root.style.setProperty("--on-accent",
+    settings.accent.toLowerCase() === "#e50914" ? "#ffffff" : "#111116");
   document.body.classList.toggle("xlarge", !!settings.xlarge);
   document.querySelector('meta[name="theme-color"]').setAttribute(
     "content", dark ? "#0b0b10" : "#f2f2f7");
@@ -859,8 +963,9 @@ async function promptInstall() {
 /* ---------- wiring ---------- */
 function init() {
   applySettings();
-  window.matchMedia("(prefers-color-scheme: dark)")
-    .addEventListener("change", applySettings);
+  const schemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  if (schemeQuery.addEventListener) schemeQuery.addEventListener("change", applySettings);
+  else if (schemeQuery.addListener) schemeQuery.addListener(applySettings);
 
   $("login-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -882,16 +987,37 @@ function init() {
   $("install-btn").addEventListener("click", promptInstall);
   $("install-btn-2").addEventListener("click", promptInstall);
 
-  let searchTimer = null;
   $("search").addEventListener("input", (event) => {
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
+    clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(() => {
       state.search = event.target.value;
       renderList();
     }, 180);
   });
+  setInterval(() => {
+    if (!$("main-view").classList.contains("hidden") && state.channels.length) renderList();
+    if (!$("guide-view").classList.contains("hidden")) renderGuide();
+  }, 60000);
+  window.addEventListener("storage", (event) => {
+    let newToken = null;
+    try { newToken = event.newValue ? JSON.parse(event.newValue) : null; } catch (e) {}
+    if (event.key === "viu_token" && newToken !== state.token) {
+      state.sessionGen++;
+      stopPlayback();
+      state.current = null;
+      state.token = newToken;
+      if (state.token) enterApp();
+      else showLogin("");
+    }
+  });
   $("refresh-btn").addEventListener("click", () => refreshGuide(true));
   $("guide-btn").addEventListener("click", () => {
+    if (state.searchTimer) {
+      clearTimeout(state.searchTimer);
+      state.searchTimer = null;
+      state.search = $("search").value;
+      renderList();
+    }
     try { history.pushState({ viuView: "guide" }, ""); } catch (e) {}
     renderGuide(); show("guide-view");
   });
@@ -921,6 +1047,8 @@ function init() {
     toggleFullscreen();
   });
   $("video").addEventListener("webkitendfullscreen", syncFullscreenButton);
+  $("video").addEventListener("webkitbeginfullscreen", syncFullscreenButton);
+  $("player-stage").addEventListener("focusin", showOverlayButtons);
   for (const eventName of ["fullscreenchange", "webkitfullscreenchange",
       "mozfullscreenchange", "MSFullscreenChange"]) {
     document.addEventListener(eventName, syncFullscreenButton);
@@ -949,7 +1077,11 @@ function init() {
     try {
       if (document.pictureInPictureElement) await document.exitPictureInPicture();
       else if (video.requestPictureInPicture) await video.requestPictureInPicture();
-      else if (video.webkitSetPresentationMode) video.webkitSetPresentationMode("picture-in-picture");
+      else if (video.webkitSetPresentationMode) {
+        video.webkitSetPresentationMode(
+          video.webkitPresentationMode === "picture-in-picture"
+            ? "inline" : "picture-in-picture");
+      }
       else toast("Picture in Picture is not available in this browser");
     } catch (e) { toast("Picture in Picture could not start"); }
   });
@@ -975,6 +1107,9 @@ function init() {
     state.sleepTimer = null;
     if (minutes > 0) {
       state.sleepTimer = setTimeout(() => {
+        state.sleepPaused = true;
+        if (state.retryTimer) { clearTimeout(state.retryTimer); state.retryTimer = null; }
+        state.playSeq++;
         $("video").pause();
         toast("Sleep timer finished");
         clearSleepTimer();
@@ -1021,8 +1156,9 @@ function init() {
     const backKeys = ["BrowserBack", "GoBack", "XF86Back", "Escape"];
     const backCodes = [4, 27, 461, 10009];
     let isBack = backKeys.includes(event.key) || backCodes.includes(event.keyCode);
-    if (isBack && event.key === "Escape" &&
-        Date.now() - state.lastFullscreenExit < 300) isBack = false;
+    if (isBack && event.repeat) isBack = false;
+    if (isBack && Date.now() - state.lastFullscreenExit < 400 &&
+        !$("player-view").classList.contains("hidden")) isBack = false;
     if (isBack) {
       if (fullscreenElement()) {
         event.preventDefault();
@@ -1037,7 +1173,9 @@ function init() {
       if (!$("guide-view").classList.contains("hidden") ||
           !$("settings-view").classList.contains("hidden")) {
         event.preventDefault();
-        show("main-view");
+        const view = history.state && history.state.viuView;
+        if (view === "guide" || view === "settings") history.back();
+        else show("main-view");
         return;
       }
       return;

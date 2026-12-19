@@ -196,7 +196,7 @@ button { cursor: pointer; }
   border-radius: 10px; padding: 0.45em 0.8em;
 }
 .setting-row input[type="checkbox"] { width: 1.4rem; height: 1.4rem; accent-color: var(--accent); }
-#guide-view { display: flex; flex-direction: column; height: 100dvh; }
+#guide-view { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 #guide-grid { overflow: auto; flex: 1; min-height: 0; padding: 1rem; padding-bottom: calc(1rem + env(safe-area-inset-bottom)); }
 .guide-row { display: flex; align-items: stretch; gap: 0.6rem; margin-bottom: 0.6rem; }
 .guide-chan {
@@ -216,7 +216,7 @@ button { cursor: pointer; }
 
 /* Player */
 #player-view { display: flex; flex-direction: column; height: 100dvh; background: #000; }
-#player-stage { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; grid-template: minmax(0, 1fr) / minmax(0, 1fr); overflow: hidden; }
+#player-stage { position: relative; flex: 1 0 auto; min-height: 200px; display: grid; place-items: center; grid-template: minmax(0, 1fr) / minmax(0, 1fr); overflow: hidden; }
 #video { width: 100%; height: 100%; max-height: 100%; min-width: 0; min-height: 0; object-fit: contain; background: #000; }
 #player-fullscreen, #player-back-overlay {
   position: absolute; top: calc(0.9rem + env(safe-area-inset-top));
@@ -308,3 +308,15 @@ img { max-width: 100%; }
   #player-view { height: auto; min-height: 100dvh; overflow-y: auto; }
   #player-stage { flex: 0 0 auto; height: 62dvh; min-height: 200px; }
 }
+
+.top-actions { flex-wrap: wrap; justify-content: flex-end; }
+.settings-grid { grid-template-columns: minmax(0, 1fr); }
+.settings-grid > * { min-width: 0; overflow-wrap: anywhere; }
+#player-channel, #player-now, #player-next, #player-error-text,
+.account-line, .setting-row { overflow-wrap: anywhere; }
+.guide-chan { flex: 0 0 150px; min-width: 0; }
+@media (max-width: 640px) { .guide-chan { flex-basis: 96px; } }
+.guide-prog { padding: 0.15rem 0.25rem; }
+#audio-only { bottom: 64px; }
+.primary, .cat-chip.active { color: var(--on-accent, #fff); }
+.guide-chan span { flex: 1 1 auto; min-width: 0; }

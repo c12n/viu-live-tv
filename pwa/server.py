@@ -82,7 +82,10 @@ def fetch(url, method="GET", body=None, timeout=30):
         req.add_header("Content-Type", "application/json")
     ctx = ssl.create_default_context()
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-        return resp.status, resp.headers.get_content_type(), resp.read()
+        data = resp.read(32 * 1024 * 1024 + 1)
+        if len(data) > 32 * 1024 * 1024:
+            raise ValueError("upstream response too large")
+        return resp.status, resp.headers.get_content_type(), data
 
 
 def token_ok(token):
@@ -100,7 +103,7 @@ def token_ok(token):
         text = data.decode("utf-8", "replace").strip().lstrip("\ufeff")
         if status == 200 and text.startswith("{"):
             parsed = json.loads(text)
-            ok = str(parsed.get("error", "0")) == "0"
+            ok = "error" in parsed and str(parsed.get("error")) == "0"
             cache_put(key, ok)  # definitive answer only
             return ok
     except Exception:
@@ -113,6 +116,8 @@ def public_host(url):
     try:
         parts = urllib.parse.urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
+            return False
+        if parts.port is not None and parts.port not in (80, 443, 8080, 8443):
             return False
         infos = socket.getaddrinfo(parts.hostname, None)
         blocked = [ipaddress.ip_network(cidr) for cidr in (
@@ -191,7 +196,9 @@ class Handler(BaseHTTPRequestHandler):
         if data.startswith(b"\xef\xbb\xbf"):
             data = data[3:]
         if cache_ttl and cache_key and status == 200:
-            cache_put(cache_key, data)
+            stripped = data.strip()
+            if stripped.startswith(b"[") and len(stripped) > 2:
+                cache_put(cache_key, data)
         self.send_bytes(status, data, "application/json")
 
     # -- routing ------------------------------------------------------
@@ -211,7 +218,11 @@ class Handler(BaseHTTPRequestHandler):
 
         def q(name):
             values = query.get(name)
-            return values[0] if values else ""
+            if values:
+                return values[0]
+            if name in ("token", "t"):
+                return self.headers.get("X-Viu-Token") or ""
+            return ""
 
         try:
             if path == "/proxy/authenticate" and self.command == "POST":
@@ -251,7 +262,9 @@ class Handler(BaseHTTPRequestHandler):
                                + urllib.parse.quote(token, safe=""),
                                method="POST", body=self.read_body())
             elif path == "/proxy/stream":
-                self.proxy_stream(q("url"), q("t"))
+                directives = {k: query[k][0] for k in query
+                              if k in ("_HLS_msn", "_HLS_part", "_HLS_skip")}
+                self.proxy_stream(q("url"), q("t"), directives)
             elif path == "/healthz":
                 self.send_json(200, {"ok": True, "app": "viu-live-tv-pwa"})
             elif path.startswith("/proxy/"):
@@ -266,13 +279,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-    def proxy_stream(self, url, token):
+    def proxy_stream(self, url, token, directives=None):
         if not url or not token_ok(token):
             self.send_json(401, {"error": "sign in required"})
             return
         if not public_host(url):
             self.send_json(400, {"error": "bad stream url"})
             return
+        if directives:
+            sep = "&" if "?" in url else "?"
+            url = url + sep + urllib.parse.urlencode(directives)
         req = urllib.request.Request(url)
         req.add_header("User-Agent", USER_AGENT)
         range_header = self.headers.get("Range")
@@ -294,20 +310,37 @@ class Handler(BaseHTTPRequestHandler):
             return
         final_url = resp.geturl()
         content_type = resp.headers.get_content_type() or ""
+        path_lower = urllib.parse.urlsplit(final_url).path.lower()
         is_playlist = (
             "mpegurl" in content_type
-            or urllib.parse.urlsplit(final_url).path.lower().endswith(".m3u8")
+            or path_lower.endswith((".m3u8", ".m3u"))
         )
         if is_playlist:
             with resp:
-                text = resp.read().decode("utf-8", "replace")
+                raw = resp.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                self.send_json(502, {"error": "playlist too large"})
+                return
+            text = raw.decode("utf-8", "replace")
+            if not text.lstrip().startswith("#EXTM3U"):
+                self.send_json(502, {"error": "not a playlist"})
+                return
             rewritten = self.rewrite_playlist(text, final_url, token)
             self.send_bytes(200, rewritten,
                             "application/vnd.apple.mpegurl")
             return
-        # Segments and keys: stream through untouched.
+        # Segments and keys: stream through, media types only.
+        allowed = content_type.startswith(("video/", "audio/", "image/")) or content_type in (
+            "application/octet-stream", "application/vnd.apple.mpegurl",
+            "application/x-mpegurl", "binary/octet-stream", "")
+        if not allowed:
+            resp.close()
+            self.send_json(415, {"error": "unsupported stream type"})
+            return
         self.send_response(resp.status)
         self.send_header("Content-Type", content_type or "application/octet-stream")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "sandbox")
         length = resp.headers.get("Content-Length")
         if length:
             self.send_header("Content-Length", length)
@@ -322,12 +355,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "HEAD":
             resp.close()
             return
-        with resp:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
+        try:
+            with resp:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except Exception:
+            self.close_connection = True
+            raise ConnectionResetError("stream interrupted")
 
     def rewrite_playlist(self, text, base_url, token):
         def proxied(uri):
