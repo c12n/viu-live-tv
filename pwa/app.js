@@ -589,6 +589,9 @@ async function playChannel(channel) {
   }
   state.current = channel;
   recordRecent(channel);
+  if ($("player-view").classList.contains("hidden")) {
+    try { history.pushState({ viuView: "player" }, ""); } catch (e) {}
+  }
   show("player-view");
   updatePlayerInfo();
   $("player-error").classList.add("hidden");
@@ -678,6 +681,13 @@ function syncFullscreenButton() {
   if (chip) chip.textContent = active ? "Exit Full Screen" : "Full Screen";
 }
 function leavePlayer() {
+  if (history.state && history.state.viuView === "player") {
+    history.back(); /* popstate handler finishes the job */
+    return;
+  }
+  finishLeavePlayer();
+}
+function finishLeavePlayer() {
   stopPlayback();
   clearSleepTimer();
   show("main-view");
@@ -815,6 +825,10 @@ function init() {
     document.addEventListener(eventName, syncFullscreenButton);
   }
   $("player-back").addEventListener("click", leavePlayer);
+  $("player-back-overlay").addEventListener("click", leavePlayer);
+  window.addEventListener("popstate", () => {
+    if (!$("player-view").classList.contains("hidden")) finishLeavePlayer();
+  });
   $("player-error-back").addEventListener("click", leavePlayer);
   $("player-retry").addEventListener("click", () => {
     if (state.current) playChannel(state.current);
