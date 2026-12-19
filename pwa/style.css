@@ -220,7 +220,13 @@ button { cursor: pointer; }
   border: 1px solid rgba(255, 255, 255, 0.28);
   backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  opacity: 1; transition: opacity 0.35s ease;
 }
+#player-stage.controls-hidden #player-fullscreen,
+#player-stage.controls-hidden #player-back-overlay {
+  opacity: 0; pointer-events: none;
+}
+#player-stage.controls-hidden { cursor: none; }
 #player-fullscreen { right: calc(0.9rem + env(safe-area-inset-right)); }
 #player-back-overlay { left: calc(0.9rem + env(safe-area-inset-left)); }
 #player-fullscreen:hover, #player-back-overlay:hover { background: rgba(20, 20, 28, 0.85); }

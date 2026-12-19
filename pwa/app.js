@@ -593,6 +593,7 @@ async function playChannel(channel) {
     try { history.pushState({ viuView: "player" }, ""); } catch (e) {}
   }
   show("player-view");
+  showOverlayButtons();
   updatePlayerInfo();
   $("player-error").classList.add("hidden");
   $("player-loading").classList.remove("hidden");
@@ -679,6 +680,28 @@ function syncFullscreenButton() {
   btn.title = active ? "Exit full screen" : "Full screen";
   const chip = $("player-fullscreen-chip");
   if (chip) chip.textContent = active ? "Exit Full Screen" : "Full Screen";
+}
+/* Overlay buttons fade out after a few seconds of watching and come
+   back on tap, mouse move or remote/key press. They stay while paused,
+   loading, on error, or while one of them has remote focus. */
+let overlayTimer = null;
+function showOverlayButtons() {
+  const stage = $("player-stage");
+  stage.classList.remove("controls-hidden");
+  clearTimeout(overlayTimer);
+  overlayTimer = setTimeout(hideOverlayButtons, 3000);
+}
+function hideOverlayButtons() {
+  const video = $("video");
+  const focused = document.activeElement;
+  if (video.paused || focused === $("player-fullscreen") ||
+      focused === $("player-back-overlay") ||
+      !$("player-loading").classList.contains("hidden") ||
+      !$("player-error").classList.contains("hidden")) {
+    overlayTimer = setTimeout(hideOverlayButtons, 3000);
+    return;
+  }
+  $("player-stage").classList.add("controls-hidden");
 }
 function leavePlayer() {
   if (history.state && history.state.viuView === "player") {
@@ -818,6 +841,11 @@ function init() {
   $("sign-out").addEventListener("click", () => signOut(true));
 
   $("player-fullscreen").addEventListener("click", toggleFullscreen);
+  for (const eventName of ["pointerdown", "touchstart", "mousemove"]) {
+    $("player-stage").addEventListener(eventName, showOverlayButtons, { passive: true });
+  }
+  $("video").addEventListener("playing", showOverlayButtons);
+  $("video").addEventListener("pause", showOverlayButtons);
   $("player-fullscreen-chip").addEventListener("click", toggleFullscreen);
   $("video").addEventListener("dblclick", toggleFullscreen);
   for (const eventName of ["fullscreenchange", "webkitfullscreenchange",
@@ -916,6 +944,7 @@ function init() {
 
   document.addEventListener("keydown", (event) => {
     if ($("player-view").classList.contains("hidden")) return;
+    showOverlayButtons();
     if (event.key === "Escape") leavePlayer();
     if (event.key.toLowerCase() === "f") toggleFullscreen();
     if (event.key.toLowerCase() === "l") $("player-last").click();
