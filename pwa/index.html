@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Viu Live TV</title>
+<meta name="description" content="Live TV for Viu members | full programme guide, favorites, profiles and native playback | unofficial personal-use client by c12n Apps">
+<meta name="theme-color" content="#0b0b10">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Viu Live TV">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- Login -->
+  <section id="login-view" class="view hidden">
+    <div class="login-card glass">
+      <img class="login-icon" src="icons/icon-192.png" alt="Viu Live TV icon">
+      <h1>Viu Live TV</h1>
+      <p class="login-sub">Sign in with your Viu account</p>
+      <form id="login-form" autocomplete="on">
+        <label for="login-user">Username or email</label>
+        <input id="login-user" name="username" type="text" autocomplete="username"
+               autocapitalize="none" autocorrect="off" required>
+        <label for="login-pass">Password</label>
+        <input id="login-pass" name="password" type="password"
+               autocomplete="current-password" required>
+        <p id="login-error" class="error hidden" role="alert"></p>
+        <button id="login-btn" class="primary" type="submit">Sign In</button>
+      </form>
+      <p class="login-note">Unofficial personal-use client. Your password is sent
+        only to Viu to sign in and is never stored. A Viu account with an
+        active VIP subscription is required.</p>
+      <button id="install-btn" class="ghost hidden" type="button">Install App</button>
+      <p id="ios-install-note" class="login-note hidden">To install on iPhone or
+        iPad: tap Share, then Add to Home Screen.</p>
+    </div>
+  </section>
+
+  <!-- Main -->
+  <section id="main-view" class="view hidden">
+    <header id="topbar" class="glass">
+      <div class="brand">
+        <img src="icons/icon-192.png" alt="">
+        <span>Viu Live TV</span>
+      </div>
+      <div class="search-wrap">
+        <input id="search" type="search" placeholder="Search channels or programmes"
+               autocapitalize="none" autocorrect="off" aria-label="Search">
+      </div>
+      <nav class="top-actions">
+        <button id="guide-btn" class="chip-btn" type="button">Guide</button>
+        <button id="refresh-btn" class="chip-btn" type="button" aria-label="Refresh guide">Refresh</button>
+        <button id="settings-btn" class="chip-btn" type="button">Settings</button>
+      </nav>
+    </header>
+
+    <div id="category-bar" role="tablist" aria-label="Categories"></div>
+
+    <main id="content">
+      <div id="status" class="status hidden"></div>
+      <div id="jump-back" class="hidden"></div>
+      <div id="sports-rail" class="hidden"></div>
+      <div id="channel-list"></div>
+      <div id="empty" class="empty hidden">
+        <p id="empty-text">No channels found.</p>
+      </div>
+    </main>
+  </section>
+
+  <!-- Guide -->
+  <section id="guide-view" class="view hidden">
+    <header class="glass subbar">
+      <button id="guide-back" class="chip-btn" type="button">Back</button>
+      <h2>Programme Guide</h2>
+      <span id="guide-clock" class="muted"></span>
+    </header>
+    <div id="guide-grid"></div>
+  </section>
+
+  <!-- Player -->
+  <section id="player-view" class="view hidden">
+    <div id="player-stage">
+      <video id="video" playsinline controls></video>
+      <div id="audio-only" class="hidden">
+        <img id="audio-logo" alt="">
+        <p>Audio only</p>
+      </div>
+      <div id="player-loading" class="hidden"><div class="spinner"></div><p id="player-loading-text">Loading channel</p></div>
+      <div id="player-error" class="hidden">
+        <p id="player-error-text">This channel could not be played.</p>
+        <div class="row">
+          <button id="player-retry" class="primary" type="button">Retry</button>
+          <button id="player-error-back" class="ghost" type="button">Back to channels</button>
+        </div>
+      </div>
+    </div>
+    <div id="player-info" class="glass">
+      <button id="player-back" class="chip-btn" type="button">Channels</button>
+      <div class="player-titles">
+        <h2 id="player-channel"></h2>
+        <p id="player-now"></p>
+        <div class="progress"><div id="player-progress"></div></div>
+        <p id="player-next" class="muted"></p>
+      </div>
+      <div class="player-actions">
+        <button id="player-fav" class="chip-btn" type="button">Favorite</button>
+        <button id="player-last" class="chip-btn" type="button">Last Channel</button>
+        <button id="player-pip" class="chip-btn" type="button">PiP</button>
+        <button id="player-airplay" class="chip-btn hidden" type="button">AirPlay</button>
+        <button id="player-audio" class="chip-btn" type="button">Audio Only</button>
+        <select id="player-sleep" class="chip-btn" aria-label="Sleep timer">
+          <option value="0">Sleep: Off</option>
+          <option value="15">Sleep: 15 min</option>
+          <option value="30">Sleep: 30 min</option>
+          <option value="45">Sleep: 45 min</option>
+          <option value="60">Sleep: 60 min</option>
+          <option value="90">Sleep: 90 min</option>
+          <option value="120">Sleep: 2 hours</option>
+        </select>
+        <select id="player-external" class="chip-btn" aria-label="Open in external player">
+          <option value="">External Player</option>
+          <option value="vlc">VLC</option>
+          <option value="infuse">Infuse</option>
+          <option value="outplayer">OutPlayer</option>
+          <option value="copy">Copy Stream URL</option>
+        </select>
+      </div>
+    </div>
+  </section>
+
+  <!-- Settings -->
+  <section id="settings-view" class="view hidden">
+    <header class="glass subbar">
+      <button id="settings-back" class="chip-btn" type="button">Back</button>
+      <h2>Settings</h2>
+      <span></span>
+    </header>
+    <div class="settings-body">
+      <div class="card glass">
+        <h3>Account</h3>
+        <p id="account-line" class="muted">Not signed in</p>
+        <p id="premium-line" class="muted"></p>
+        <button id="sign-out" class="danger" type="button">Sign Out</button>
+      </div>
+      <div class="card glass">
+        <h3>Appearance</h3>
+        <label class="setting-row"><span>Theme</span>
+          <select id="set-theme">
+            <option value="auto">Auto</option>
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+        </label>
+        <label class="setting-row"><span>Accent colour</span>
+          <select id="set-accent">
+            <option value="#e50914">Red</option>
+            <option value="#0a84ff">Blue</option>
+            <option value="#bf5af2">Purple</option>
+            <option value="#ff6482">Pink</option>
+            <option value="#30d158">Green</option>
+            <option value="#ff9f0a">Orange</option>
+          </select>
+        </label>
+        <label class="setting-row"><span>Extra-large text</span>
+          <input id="set-xlarge" type="checkbox">
+        </label>
+      </div>
+      <div class="card glass">
+        <h3>Playback</h3>
+        <label class="setting-row"><span>Always use the stream proxy</span>
+          <input id="set-proxy" type="checkbox">
+        </label>
+        <p class="muted small">Direct playback is tried first. Turn this on if
+          channels fail to start on your network. The proxy is also used
+          automatically for plain HTTP streams.</p>
+      </div>
+      <div class="card glass">
+        <h3>About</h3>
+        <p class="muted">Viu Live TV for the web, version 1.0.0. The same live
+          TV client as the iPhone, iPad, Mac, Android, Android TV and Windows
+          apps, installable from the browser.</p>
+        <p class="muted small">Copyright (c) 2026 c12n Apps | MIT License.
+          Not affiliated with Viu.</p>
+        <button id="install-btn-2" class="ghost hidden" type="button">Install App</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="toast" class="hidden" role="status"></div>
+</div>
+<script src="vendor/hls.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

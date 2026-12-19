@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Viu Live TV PWA server.
+
+Serves the static PWA and a small same-origin proxy for the Viu API.
+The Viu API sends no CORS headers, so a browser app cannot call it
+directly; this proxy forwards the fixed set of endpoints the app uses,
+with the same User-Agent as the native apps. It also proxies HLS
+playlists and segments for streams that browsers cannot play directly
+(plain HTTP streams on an HTTPS page, or missing CORS headers).
+
+No credentials or tokens are stored or logged. The sign-in token lives
+only in the browser and is passed through per request.
+
+Copyright (c) 2026 c12n Apps | MIT License
+"""
+
+import gzip
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+PORT = int(os.environ.get("VIU_PWA_PORT", "8931"))
+API_BASE = "https://api.viu.rs"
+USER_AGENT = "viutvapp/1.12 LH"
+
+MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json",
+    ".webmanifest": "application/manifest+json",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+}
+
+# Short-lived caches: EPG responses per token+tag, token validity checks.
+_cache = {}
+_cache_lock = threading.Lock()
+
+
+def cache_get(key, ttl):
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and time.time() - hit[0] < ttl:
+            return hit[1]
+    return None
+
+
+def cache_put(key, value):
+    with _cache_lock:
+        if len(_cache) > 64:
+            _cache.clear()
+        _cache[key] = (time.time(), value)
+
+
+def fetch(url, method="GET", body=None, timeout=30):
+    req = urllib.request.Request(url, data=body, method=method)
+    req.add_header("User-Agent", USER_AGENT)
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+    ctx = ssl.create_default_context()
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        return resp.status, resp.headers.get_content_type(), resp.read()
+
+
+def token_ok(token):
+    """Validate a token against checkservice, cached for 5 minutes."""
+    if not token or len(token) < 8 or len(token) > 512:
+        return False
+    key = "tok:" + hashlib.sha256(token.encode()).hexdigest()
+    cached = cache_get(key, 300)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        status, _ct, data = fetch(
+            API_BASE + "/api/4/checkservice/" + urllib.parse.quote(token, safe="")
+        )
+        text = data.decode("utf-8", "replace").strip().lstrip("\ufeff")
+        if status == 200 and text.startswith("{"):
+            parsed = json.loads(text)
+            ok = str(parsed.get("error", "0")) == "0"
+    except Exception:
+        ok = False
+    cache_put(key, ok)
+    return ok
+
+
+def public_host(url):
+    """True when the URL is http(s) and resolves to a public address."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return False
+        infos = socket.getaddrinfo(parts.hostname, None)
+        blocked = [ipaddress.ip_network(cidr) for cidr in (
+            "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+            "169.254.0.0/16", "0.0.0.0/8", "::1/128", "fc00::/7",
+            "fe80::/10",
+        )]
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if any(ip in net for net in blocked if ip.version == net.version):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "ViuPWA/1.0"
+
+    def log_message(self, fmt, *args):
+        pass  # never log request lines: they can carry tokens
+
+    # -- helpers ------------------------------------------------------
+    def send_bytes(self, status, body, content_type, cache="no-store"):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        use_gzip = (
+            len(body) > 1024
+            and "gzip" in (self.headers.get("Accept-Encoding") or "")
+            and (content_type.startswith("text/") or "json" in content_type
+                 or "javascript" in content_type)
+        )
+        if use_gzip:
+            body = gzip.compress(body, 6)
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_json(self, status, obj):
+        self.send_bytes(status, json.dumps(obj), "application/json")
+
+    def read_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 65536:
+            return b""
+        return self.rfile.read(length)
+
+    def proxy_api(self, url, method="GET", body=None, cache_ttl=0, cache_key=None):
+        if cache_ttl and cache_key:
+            hit = cache_get(cache_key, cache_ttl)
+            if hit is not None:
+                self.send_bytes(200, hit, "application/json")
+                return
+        try:
+            status, _ct, data = fetch(url, method=method, body=body)
+        except urllib.error.HTTPError as exc:
+            data = exc.read() if exc.fp else b""
+            status = exc.code
+        except Exception as exc:
+            self.send_json(502, {"error": "proxy", "message": str(exc)[:200]})
+            return
+        if data.startswith(b"\xef\xbb\xbf"):
+            data = data[3:]
+        if cache_ttl and cache_key and status == 200:
+            cache_put(cache_key, data)
+        self.send_bytes(status, data, "application/json")
+
+    # -- routing ------------------------------------------------------
+    def do_GET(self):
+        self.route()
+
+    def do_HEAD(self):
+        self.route()
+
+    def do_POST(self):
+        self.route()
+
+    def route(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+
+        def q(name):
+            values = query.get(name)
+            return values[0] if values else ""
+
+        try:
+            if path == "/proxy/authenticate" and self.command == "POST":
+                self.proxy_api(API_BASE + "/api/4/authenticate",
+                               method="POST", body=self.read_body())
+            elif path == "/proxy/tags":
+                token = q("token")
+                url = API_BASE + "/epg_tags.php?token=" + token
+                key = "tags:" + hashlib.sha256(token.encode()).hexdigest()
+                self.proxy_api(url, cache_ttl=300, cache_key=key)
+            elif path == "/proxy/epg":
+                token = q("token")
+                tag = q("tag")
+                url = API_BASE + "/epgjson.php?token=" + token
+                if tag:
+                    url += "&tag=" + urllib.parse.quote(tag, safe="")
+                key = "epg:" + hashlib.sha256((token + "|" + tag).encode()).hexdigest()
+                self.proxy_api(url, cache_ttl=300, cache_key=key)
+            elif path == "/proxy/account":
+                token = q("token")
+                self.proxy_api(API_BASE + "/api/4/accountinfo/"
+                               + urllib.parse.quote(token, safe=""))
+            elif path.startswith("/proxy/links/"):
+                stream_id = path.rsplit("/", 1)[-1]
+                if not stream_id.isdigit():
+                    self.send_json(400, {"error": "bad stream id"})
+                    return
+                token = q("token")
+                self.proxy_api(API_BASE + "/api/4/live-tv/links/" + stream_id
+                               + "/" + urllib.parse.quote(token, safe=""))
+            elif path == "/proxy/favorite" and self.command == "POST":
+                token = q("token")
+                action = "save" if q("action") != "remove" else "remove"
+                self.proxy_api(API_BASE + "/api/4/" + action
+                               + "/stream/favorite/"
+                               + urllib.parse.quote(token, safe=""),
+                               method="POST", body=self.read_body())
+            elif path == "/proxy/stream":
+                self.proxy_stream(q("url"), q("t"))
+            elif path == "/healthz":
+                self.send_json(200, {"ok": True, "app": "viu-live-tv-pwa"})
+            elif path.startswith("/proxy/"):
+                self.send_json(404, {"error": "unknown proxy endpoint"})
+            else:
+                self.serve_static(path)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            try:
+                self.send_json(500, {"error": "server", "message": str(exc)[:200]})
+            except Exception:
+                pass
+
+    def proxy_stream(self, url, token):
+        if not url or not token_ok(token):
+            self.send_json(401, {"error": "sign in required"})
+            return
+        if not public_host(url):
+            self.send_json(400, {"error": "bad stream url"})
+            return
+        req = urllib.request.Request(url)
+        req.add_header("User-Agent", USER_AGENT)
+        range_header = self.headers.get("Range")
+        if range_header:
+            req.add_header("Range", range_header)
+        try:
+            resp = urllib.request.urlopen(req, timeout=30)
+        except urllib.error.HTTPError as exc:
+            self.send_json(exc.code, {"error": "stream fetch failed"})
+            return
+        except Exception as exc:
+            self.send_json(502, {"error": "stream fetch failed",
+                                 "message": str(exc)[:200]})
+            return
+        final_url = resp.geturl()
+        content_type = resp.headers.get_content_type() or ""
+        is_playlist = (
+            "mpegurl" in content_type
+            or urllib.parse.urlsplit(final_url).path.lower().endswith(".m3u8")
+        )
+        if is_playlist:
+            text = resp.read().decode("utf-8", "replace")
+            rewritten = self.rewrite_playlist(text, final_url, token)
+            self.send_bytes(200, rewritten,
+                            "application/vnd.apple.mpegurl")
+            return
+        # Segments and keys: stream through untouched.
+        self.send_response(resp.status)
+        self.send_header("Content-Type", content_type or "application/octet-stream")
+        length = resp.headers.get("Content-Length")
+        if length:
+            self.send_header("Content-Length", length)
+        content_range = resp.headers.get("Content-Range")
+        if content_range:
+            self.send_header("Content-Range", content_range)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            self.wfile.write(chunk)
+
+    def rewrite_playlist(self, text, base_url, token):
+        def proxied(uri):
+            absolute = urllib.parse.urljoin(base_url, uri.strip())
+            return ("/proxy/stream?url=" + urllib.parse.quote(absolute, safe="")
+                    + "&t=" + urllib.parse.quote(token, safe=""))
+
+        out = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                out.append(line)
+            elif stripped.startswith("#"):
+                # Rewrite URI="..." attributes (keys, alternate renditions).
+                line = re.sub(r'URI="([^"]+)"',
+                              lambda m: 'URI="' + proxied(m.group(1)) + '"',
+                              line)
+                out.append(line)
+            else:
+                out.append(proxied(stripped))
+        return "\n".join(out) + "\n"
+
+    def serve_static(self, path):
+        if path in ("/", ""):
+            path = "/index.html"
+        rel = urllib.parse.unquote(path).lstrip("/")
+        full = os.path.normpath(os.path.join(ROOT, rel))
+        if not full.startswith(ROOT) or not os.path.isfile(full):
+            # SPA fallback for app routes, 404 for asset-looking paths.
+            if "." in os.path.basename(rel):
+                self.send_json(404, {"error": "not found"})
+                return
+            full = os.path.join(ROOT, "index.html")
+            rel = "index.html"
+        ext = os.path.splitext(full)[1].lower()
+        if ext not in MIME:
+            self.send_json(404, {"error": "not found"})
+            return
+        content_type = MIME[ext]
+        with open(full, "rb") as fh:
+            data = fh.read()
+        if rel in ("index.html", "sw.js", "manifest.webmanifest"):
+            cache = "no-cache"
+        elif rel.startswith("vendor/") or rel.startswith("icons/"):
+            cache = "public, max-age=604800, immutable"
+        else:
+            cache = "public, max-age=3600"
+        self.send_bytes(200, data, content_type, cache=cache)
+
+
+def main():
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server.daemon_threads = True
+    print("Viu Live TV PWA listening on port %d" % PORT, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,865 @@
+"use strict";
+/* Viu Live TV PWA | Copyright (c) 2026 c12n Apps | MIT License */
+
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(key, fallback) {
+    try {
+      const raw = localStorage.getItem("viu_" + key);
+      return raw === null ? fallback : JSON.parse(raw);
+    } catch (e) { return fallback; }
+  },
+  set(key, value) {
+    try { localStorage.setItem("viu_" + key, JSON.stringify(value)); } catch (e) {}
+  },
+  remove(key) { try { localStorage.removeItem("viu_" + key); } catch (e) {} }
+};
+
+const state = {
+  token: store.get("token", null),
+  username: store.get("username", ""),
+  account: null,
+  channels: [],
+  tags: [],
+  category: "FAVORITES",
+  search: "",
+  favorites: new Set(store.get("favorites", [])),
+  favOrder: store.get("fav_order", []),
+  recents: store.get("recents", []),
+  recentAt: store.get("recent_at", {}),
+  current: null,
+  lastChannelId: null,
+  streamUrl: null,
+  hls: null,
+  sleepTimer: null,
+  loading: false
+};
+
+const settings = {
+  theme: store.get("theme", "auto"),
+  accent: store.get("accent", "#e50914"),
+  xlarge: store.get("xlarge", false),
+  alwaysProxy: store.get("always_proxy", false)
+};
+
+/* ---------- helpers ---------- */
+function esc(text) {
+  return String(text == null ? "" : text)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function decodeEntities(text) {
+  if (!text) return "";
+  const el = document.createElement("textarea");
+  el.innerHTML = text;
+  return el.value;
+}
+let toastTimer = null;
+function toast(message) {
+  const el = $("toast");
+  el.textContent = message;
+  el.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
+}
+function show(viewId) {
+  for (const id of ["login-view", "main-view", "guide-view", "player-view", "settings-view"]) {
+    $(id).classList.toggle("hidden", id !== viewId);
+  }
+}
+
+/* EPG dates: "yyyy-MM-dd HH:mm:ss" with a per-programme timezone offset. */
+function parseEpgDate(raw, tz) {
+  if (!raw) return null;
+  const text = String(raw).trim();
+  const m = text.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (m) {
+    const offset = tzOffsetMinutes(tz);
+    if (offset !== null) {
+      return new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) - offset * 60000);
+    }
+    return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+  }
+  const asNumber = Number(text);
+  if (!Number.isNaN(asNumber) && asNumber > 0) {
+    return new Date(text.length >= 12 ? asNumber : asNumber * 1000);
+  }
+  const parsed = new Date(text);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+function tzOffsetMinutes(tz) {
+  if (!tz) return null;
+  let s = String(tz).toUpperCase().replace("GMT", "").replace("UTC", "").trim();
+  if (!s) return 0;
+  const sign = s[0] === "-" ? -1 : 1;
+  if (s[0] !== "+" && s[0] !== "-") return null;
+  s = s.slice(1).replace(":", "");
+  if (!/^\d+$/.test(s)) return null;
+  const hours = s.length <= 2 ? parseInt(s, 10) : parseInt(s.slice(0, 2), 10);
+  const minutes = s.length <= 2 ? 0 : parseInt(s.slice(2), 10);
+  return sign * (hours * 60 + minutes);
+}
+function fmtTime(date) {
+  if (!date) return "";
+  return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function normalizeChannel(raw) {
+  const schedule = Array.isArray(raw.schedule) ? raw.schedule.map((p) => ({
+    name: decodeEntities(p.name || p.title || "No programme info"),
+    description: decodeEntities(p.description || p.desc || ""),
+    start: parseEpgDate(p.timestart || p.start || p.start_time, p.timezone || p.tz),
+    end: parseEpgDate(p.timeend || p.end || p.end_time || p.stop, p.timezone || p.tz)
+  })) : [];
+  return {
+    id: Number(raw.stream_id != null ? raw.stream_id : raw.id),
+    num: raw.num != null ? Number(raw.num) : null,
+    name: decodeEntities(raw.name || raw.title || "Channel"),
+    icon: raw.stream_icon || raw.icon || raw.logo || "",
+    tags: String(raw.tags || ""),
+    currentShow: decodeEntities(raw.current_show || ""),
+    schedule
+  };
+}
+function nowProgramme(channel, at) {
+  const now = at || new Date();
+  const live = channel.schedule.find((p) => p.start && p.end && now >= p.start && now < p.end);
+  if (live) return live;
+  const started = channel.schedule.filter((p) => p.start && p.start <= now);
+  return started.length ? started[started.length - 1] : null;
+}
+function nextProgramme(channel, at) {
+  const now = at || new Date();
+  return channel.schedule.find((p) => p.start && p.start > now) || null;
+}
+function nowText(channel) {
+  const prog = nowProgramme(channel);
+  if (prog && prog.name) return prog.name;
+  return channel.currentShow || "No programme info";
+}
+function categorySet(channel) {
+  return new Set(channel.tags.split(",").map((t) =>
+    t.trim().toUpperCase().replace(/\s+/g, "_")).filter(Boolean));
+}
+function isSports(channel) {
+  return channel.tags.toUpperCase().includes("SPORT");
+}
+
+/* ---------- API through the same-origin proxy ---------- */
+async function api(path, options) {
+  const resp = await fetch(path, options);
+  const text = (await resp.text()).replace(/^\ufeff/, "");
+  if (text.trim().toLowerCase() === "expired") {
+    const err = new Error("Your Viu session has expired. Sign in again.");
+    err.expired = true;
+    throw err;
+  }
+  let data = null;
+  try { data = JSON.parse(text); } catch (e) { /* plain text */ }
+  if (!resp.ok) {
+    throw new Error((data && data.message) || text.trim() || ("Server error " + resp.status));
+  }
+  if (data === null) throw new Error(text.trim() || "Unexpected server response.");
+  return data;
+}
+const tokenQuery = () => "token=" + encodeURIComponent(state.token || "");
+
+async function login(user, password) {
+  const data = await api("/proxy/authenticate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user, password })
+  });
+  if (String(data.error) !== "0" || !data.token) {
+    throw new Error(data.message || "Sign in failed. Check your username and password.");
+  }
+  state.token = data.token;
+  state.username = user;
+  store.set("token", state.token);
+  store.set("username", user);
+}
+
+async function loadAccount() {
+  const data = await api("/proxy/account?" + tokenQuery());
+  if (String(data.error) === "4") {
+    const err = new Error("Your Viu session has expired. Sign in again.");
+    err.expired = true;
+    throw err;
+  }
+  state.account = data;
+  return data;
+}
+function premiumActive(account) {
+  if (!account) return false;
+  if (String(account.Your_Premium_Status || "").toUpperCase() === "ACTIVE") return true;
+  const expiry = account.Premium_Expires_on ? new Date(account.Premium_Expires_on) : null;
+  return !!(expiry && !Number.isNaN(expiry.getTime()) && expiry > new Date());
+}
+
+async function loadChannels() {
+  const tags = await api("/proxy/tags?" + tokenQuery());
+  state.tags = (Array.isArray(tags) ? tags : [])
+    .filter((t) => t && t.parameter_name)
+    .map((t) => ({ name: t.displayname || t.parameter_name, param: t.parameter_name }));
+  const all = await api("/proxy/epg?" + tokenQuery() + "&tag=ALL");
+  if (!Array.isArray(all) || !all.length) throw new Error("The server returned an empty channel list.");
+  const byId = new Map();
+  for (const raw of all) {
+    const channel = normalizeChannel(raw);
+    if (channel.id && !byId.has(channel.id)) byId.set(channel.id, channel);
+  }
+  state.channels = Array.from(byId.values()).sort((a, b) =>
+    (a.num == null ? 1e9 : a.num) - (b.num == null ? 1e9 : b.num) ||
+    a.name.localeCompare(b.name));
+  reconcileFavorites();
+}
+
+async function reconcileFavorites() {
+  try {
+    const server = await api("/proxy/epg?" + tokenQuery() + "&tag=FAVORITES");
+    if (Array.isArray(server)) {
+      for (const raw of server) {
+        const id = Number(raw.stream_id != null ? raw.stream_id : raw.id);
+        if (id) state.favorites.add(id);
+      }
+      saveFavorites();
+    }
+  } catch (e) { /* local favorites still work */ }
+}
+function saveFavorites() {
+  store.set("favorites", Array.from(state.favorites));
+  store.set("fav_order", state.favOrder);
+}
+async function toggleFavorite(channel) {
+  const nowFavorite = !state.favorites.has(channel.id);
+  if (nowFavorite) {
+    state.favorites.add(channel.id);
+    if (!state.favOrder.includes(channel.id)) state.favOrder.push(channel.id);
+  } else {
+    state.favorites.delete(channel.id);
+    state.favOrder = state.favOrder.filter((id) => id !== channel.id);
+  }
+  saveFavorites();
+  renderList();
+  updatePlayerFav();
+  try {
+    await api("/proxy/favorite?" + tokenQuery() + "&action=" + (nowFavorite ? "save" : "remove"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stream_id: channel.id, title_id: 0, title_type: 0 })
+    });
+  } catch (e) {
+    toast("Saved on this device. Server sync failed.");
+  }
+}
+
+/* ---------- rendering ---------- */
+function channelById(id) {
+  return state.channels.find((c) => c.id === id) || null;
+}
+function visibleChannels() {
+  const query = state.search.trim().toLowerCase();
+  let list;
+  if (state.category === "FAVORITES") {
+    const ordered = [];
+    for (const id of state.favOrder) {
+      const channel = channelById(id);
+      if (channel && state.favorites.has(id)) ordered.push(channel);
+    }
+    for (const channel of state.channels) {
+      if (state.favorites.has(channel.id) && !ordered.includes(channel)) ordered.push(channel);
+    }
+    list = ordered;
+  } else if (state.category === "RECENT") {
+    list = state.recents.map(channelById).filter(Boolean);
+  } else if (state.category === "ALL") {
+    list = state.channels;
+  } else {
+    list = state.channels.filter((c) => categorySet(c).has(state.category));
+  }
+  if (query) {
+    list = list.filter((c) =>
+      c.name.toLowerCase().includes(query) ||
+      nowText(c).toLowerCase().includes(query) ||
+      c.schedule.some((p) => p.name.toLowerCase().includes(query)));
+  }
+  return list;
+}
+
+function renderCategories() {
+  const bar = $("category-bar");
+  const base = [
+    { name: "Favorites", param: "FAVORITES" },
+    { name: "Recent", param: "RECENT" },
+    { name: "All Channels", param: "ALL" }
+  ];
+  const seen = new Set(base.map((b) => b.param));
+  const rest = state.tags.filter((t) => !seen.has(t.param.toUpperCase()));
+  bar.innerHTML = base.concat(rest).map((t) =>
+    '<button type="button" role="tab" class="cat-chip' +
+    (state.category === t.param ? " active" : "") +
+    '" data-cat="' + esc(t.param) + '">' + esc(t.name) + "</button>"
+  ).join("");
+  bar.querySelectorAll(".cat-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.category = chip.dataset.cat;
+      renderCategories();
+      renderList();
+      $("content").scrollTop = 0;
+    });
+  });
+}
+
+function progressHtml(channel) {
+  const prog = nowProgramme(channel);
+  if (!prog || !prog.start || !prog.end || prog.end <= prog.start) return "";
+  const pct = Math.min(100, Math.max(0,
+    (Date.now() - prog.start.getTime()) / (prog.end - prog.start) * 100));
+  return '<div class="progress"><div style="width:' + pct.toFixed(1) + '%"></div></div>';
+}
+function endsText(channel) {
+  const prog = nowProgramme(channel);
+  if (!prog || !prog.end) return "";
+  const mins = Math.max(0, Math.round((prog.end - Date.now()) / 60000));
+  return "Ends " + fmtTime(prog.end) + (mins ? " | " + mins + " min left" : "");
+}
+
+function renderJumpBack() {
+  const wrap = $("jump-back");
+  const recentId = state.recents[0];
+  const channel = recentId ? channelById(recentId) : null;
+  const watchedAt = recentId ? state.recentAt[recentId] : null;
+  const prog = channel ? nowProgramme(channel) : null;
+  const fresh = watchedAt && (Date.now() - watchedAt) < 3 * 3600 * 1000;
+  const enoughLeft = prog && prog.end && (prog.end - Date.now()) > 5 * 60000;
+  if (!channel || !fresh || !enoughLeft || state.search || state.category !== "FAVORITES") {
+    wrap.classList.add("hidden");
+    wrap.innerHTML = "";
+    return;
+  }
+  wrap.classList.remove("hidden");
+  wrap.innerHTML =
+    '<button type="button" class="jump-card" id="jump-card">' +
+    (channel.icon ? '<img src="' + esc(channel.icon) + '" alt="" loading="lazy">' : "") +
+    '<span class="channel-main"><span class="channel-name">Jump back in: ' + esc(channel.name) +
+    '</span><span class="channel-now">' + esc(nowText(channel)) + " | " + esc(endsText(channel)) +
+    "</span></span></button>";
+  $("jump-card").addEventListener("click", () => playChannel(channel));
+}
+
+function renderSports() {
+  const wrap = $("sports-rail");
+  if (state.search || state.category !== "FAVORITES") {
+    wrap.classList.add("hidden");
+    wrap.innerHTML = "";
+    return;
+  }
+  const sports = state.channels.filter((c) => isSports(c) && nowProgramme(c)).slice(0, 24);
+  if (!sports.length) {
+    wrap.classList.add("hidden");
+    wrap.innerHTML = "";
+    return;
+  }
+  wrap.classList.remove("hidden");
+  wrap.innerHTML = '<h2 class="section-title">Live Sports Now</h2><div class="rail">' +
+    sports.map((c) =>
+      '<button type="button" class="rail-card" data-play="' + c.id + '">' +
+      (c.icon ? '<img src="' + esc(c.icon) + '" alt="" loading="lazy">' : "") +
+      '<div class="name">' + esc(c.name) + '<span class="live-badge">LIVE</span></div>' +
+      '<div class="now">' + esc(nowText(c)) + "</div>" + progressHtml(c) + "</button>"
+    ).join("") + "</div>";
+  wrap.querySelectorAll("[data-play]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const channel = channelById(Number(el.dataset.play));
+      if (channel) playChannel(channel);
+    });
+  });
+}
+
+function renderList() {
+  renderJumpBack();
+  renderSports();
+  const list = visibleChannels();
+  const wrap = $("channel-list");
+  $("empty").classList.toggle("hidden", list.length > 0);
+  if (!list.length) {
+    $("empty-text").textContent = state.category === "FAVORITES" && !state.search
+      ? "No favorites yet. Tap the star on any channel, or pick a category above."
+      : "No channels found.";
+  }
+  wrap.innerHTML = list.map((c) => {
+    const next = nextProgramme(c);
+    return '<div class="channel-row" data-row="' + c.id + '" role="button" tabindex="0">' +
+      (c.icon ? '<img class="logo" src="' + esc(c.icon) + '" alt="" loading="lazy">' : '<img class="logo" alt="">') +
+      '<div class="channel-main"><div class="channel-name">' + esc(c.name) + "</div>" +
+      '<div class="channel-now">' + esc(nowText(c)) + "</div>" +
+      (next ? '<div class="channel-next">Next: ' + esc(next.name) + " at " + fmtTime(next.start) + "</div>" : "") +
+      progressHtml(c) + "</div>" +
+      '<span class="ends">' + esc(endsText(c)) + "</span>" +
+      '<button type="button" class="fav-btn' + (state.favorites.has(c.id) ? " on" : "") +
+      '" data-fav="' + c.id + '" aria-label="Toggle favorite">' +
+      (state.favorites.has(c.id) ? "★" : "☆") + "</button></div>";
+  }).join("");
+  wrap.querySelectorAll("[data-row]").forEach((row) => {
+    const open = () => {
+      const channel = channelById(Number(row.dataset.row));
+      if (channel) playChannel(channel);
+    };
+    row.addEventListener("click", (event) => {
+      if (event.target.closest("[data-fav]")) return;
+      open();
+    });
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); }
+    });
+  });
+  wrap.querySelectorAll("[data-fav]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const channel = channelById(Number(btn.dataset.fav));
+      if (channel) toggleFavorite(channel);
+    });
+  });
+}
+
+function setStatus(text) {
+  const el = $("status");
+  if (!text) {
+    el.classList.add("hidden");
+    el.textContent = "";
+  } else {
+    el.classList.remove("hidden");
+    el.textContent = text;
+  }
+}
+
+async function refreshGuide(announce) {
+  if (state.loading) return;
+  state.loading = true;
+  setStatus("Loading channels and programme guide...");
+  try {
+    await loadAccount();
+    await loadChannels();
+    renderCategories();
+    renderList();
+    setStatus("");
+    if (!premiumActive(state.account)) {
+      setStatus("Your Viu VIP subscription is not active. Renew at viu.to, then refresh.");
+    } else if (announce) {
+      toast(state.channels.length.toLocaleString() + " channels loaded");
+    }
+  } catch (err) {
+    if (err.expired) {
+      signOut(false);
+      showLogin("Your Viu session has expired. Sign in again.");
+    } else {
+      setStatus("Could not load the guide: " + err.message);
+    }
+  } finally {
+    state.loading = false;
+  }
+}
+
+/* ---------- guide grid ---------- */
+function renderGuide() {
+  const start = new Date();
+  start.setMinutes(0, 0, 0);
+  const windowMs = 6 * 3600 * 1000;
+  const end = new Date(start.getTime() + windowMs);
+  $("guide-clock").textContent = fmtTime(new Date()) + " | next 6 hours";
+  const channels = visibleChannels().slice(0, 120);
+  $("guide-grid").innerHTML = channels.map((c) => {
+    const progs = c.schedule.filter((p) => p.start && p.end && p.end > start && p.start < end);
+    const blocks = progs.map((p) => {
+      const left = Math.max(0, (p.start - start) / windowMs * 100);
+      const width = Math.max(2, (Math.min(p.end, end) - Math.max(p.start, start)) / windowMs * 100);
+      const live = Date.now() >= p.start && Date.now() < p.end;
+      return '<button type="button" class="guide-prog' + (live ? " live" : "") +
+        '" data-play="' + c.id + '" style="left:' + left.toFixed(2) + "%;width:" +
+        width.toFixed(2) + '%" title="' + esc(p.name) + '">' + esc(p.name) +
+        '<span class="t">' + fmtTime(p.start) + " to " + fmtTime(p.end) + "</span></button>";
+    }).join("");
+    return '<div class="guide-row"><button type="button" class="guide-chan" data-play="' + c.id + '">' +
+      (c.icon ? '<img src="' + esc(c.icon) + '" alt="" loading="lazy">' : "") +
+      "<span>" + esc(c.name) + '</span></button><div class="guide-track">' + blocks + "</div></div>";
+  }).join("") || '<p class="muted">No guide data for this list yet.</p>';
+  $("guide-grid").querySelectorAll("[data-play]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const channel = channelById(Number(el.dataset.play));
+      if (channel) playChannel(channel);
+    });
+  });
+}
+
+/* ---------- player ---------- */
+function recordRecent(channel) {
+  state.recents = [channel.id].concat(state.recents.filter((id) => id !== channel.id)).slice(0, 12);
+  state.recentAt[channel.id] = Date.now();
+  store.set("recents", state.recents);
+  store.set("recent_at", state.recentAt);
+}
+function updatePlayerInfo() {
+  const channel = state.current;
+  if (!channel) return;
+  $("player-channel").textContent = channel.name;
+  $("player-now").textContent = nowText(channel);
+  const next = nextProgramme(channel);
+  $("player-next").textContent = next
+    ? "Next: " + next.name + " at " + fmtTime(next.start) + " | " + endsText(channel)
+    : endsText(channel);
+  const prog = nowProgramme(channel);
+  const pct = prog && prog.start && prog.end && prog.end > prog.start
+    ? Math.min(100, Math.max(0, (Date.now() - prog.start) / (prog.end - prog.start) * 100))
+    : 0;
+  $("player-progress").style.width = pct + "%";
+  if ("mediaSession" in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: nowText(channel),
+      artist: channel.name,
+      album: "Viu Live TV",
+      artwork: channel.icon ? [{ src: channel.icon }] : []
+    });
+  }
+  updatePlayerFav();
+}
+function updatePlayerFav() {
+  if (!state.current) return;
+  $("player-fav").textContent = state.favorites.has(state.current.id)
+    ? "★ Favorite" : "☆ Favorite";
+}
+function proxiedStream(url) {
+  return "/proxy/stream?url=" + encodeURIComponent(url) +
+    "&t=" + encodeURIComponent(state.token || "");
+}
+function stopPlayback() {
+  const video = $("video");
+  if (state.hls) { state.hls.destroy(); state.hls = null; }
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+}
+function attachStream(url, useProxy, attempt) {
+  const video = $("video");
+  const source = useProxy ? proxiedStream(url) : url;
+  if (state.hls) { state.hls.destroy(); state.hls = null; }
+  let settled = false;
+  const fail = (message) => {
+    if (settled) return;
+    settled = true;
+    if (!useProxy) {
+      $("player-loading-text").textContent = "Trying the stream proxy...";
+      attachStream(url, true, attempt);
+    } else if (attempt < 3) {
+      $("player-loading-text").textContent =
+        "Reconnecting (" + (attempt + 1) + " of 3)...";
+      setTimeout(() => {
+        if (state.current) attachStream(url, true, attempt + 1);
+      }, [2000, 5000, 10000][attempt]);
+    } else {
+      $("player-loading").classList.add("hidden");
+      $("player-error-text").textContent =
+        message || "This channel could not be played right now.";
+      $("player-error").classList.remove("hidden");
+    }
+  };
+  video.onerror = () => fail("This channel could not be played right now.");
+  video.onplaying = () => {
+    settled = true;
+    $("player-loading").classList.add("hidden");
+    $("player-error").classList.add("hidden");
+  };
+  if (video.canPlayType("application/vnd.apple.mpegurl")) {
+    video.src = source;
+    video.play().catch(() => { /* user can press play */ });
+  } else if (window.Hls && Hls.isSupported()) {
+    const hls = new Hls({ liveSyncDurationCount: 3, maxBufferLength: 30 });
+    state.hls = hls;
+    hls.on(Hls.Events.ERROR, (event, data) => {
+      if (data && data.fatal) fail("This channel could not be played right now.");
+    });
+    hls.loadSource(source);
+    hls.attachMedia(video);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+  } else {
+    fail("This browser cannot play live HLS streams.");
+  }
+}
+async function playChannel(channel) {
+  if (state.current && state.current.id !== channel.id) {
+    state.lastChannelId = state.current.id;
+  }
+  state.current = channel;
+  recordRecent(channel);
+  show("player-view");
+  updatePlayerInfo();
+  $("player-error").classList.add("hidden");
+  $("player-loading").classList.remove("hidden");
+  $("player-loading-text").textContent = "Loading " + channel.name + "...";
+  $("audio-only").classList.add("hidden");
+  $("video").classList.remove("hidden");
+  try {
+    const links = await api("/proxy/links/" + channel.id + "?" + tokenQuery());
+    const url = links.live_link || links.link || links.url || links.stream_url;
+    if (!url || (links.error && String(links.error) !== "0")) {
+      throw new Error(links.message || "No playable link for this channel.");
+    }
+    state.streamUrl = url;
+    if (links.is_favorite != null) {
+      const fav = links.is_favorite === true || links.is_favorite === 1 ||
+        String(links.is_favorite).toLowerCase() === "true";
+      if (fav && !state.favorites.has(channel.id)) {
+        state.favorites.add(channel.id);
+        saveFavorites();
+        updatePlayerFav();
+      }
+    }
+    const needsProxy = settings.alwaysProxy || url.startsWith("http://");
+    attachStream(url, needsProxy, 0);
+  } catch (err) {
+    if (err.expired) {
+      signOut(false);
+      showLogin("Your Viu session has expired. Sign in again.");
+      return;
+    }
+    $("player-loading").classList.add("hidden");
+    $("player-error-text").textContent = err.message;
+    $("player-error").classList.remove("hidden");
+  }
+}
+function leavePlayer() {
+  stopPlayback();
+  clearSleepTimer();
+  show("main-view");
+  renderList();
+}
+function clearSleepTimer() {
+  if (state.sleepTimer) clearTimeout(state.sleepTimer);
+  state.sleepTimer = null;
+  $("player-sleep").value = "0";
+}
+
+/* ---------- auth screens ---------- */
+function showLogin(error) {
+  show("login-view");
+  const errEl = $("login-error");
+  if (error) {
+    errEl.textContent = error;
+    errEl.classList.remove("hidden");
+  } else {
+    errEl.classList.add("hidden");
+  }
+  if (state.username) $("login-user").value = state.username;
+  const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  const standalone = window.matchMedia("(display-mode: standalone)").matches ||
+    window.navigator.standalone;
+  $("ios-install-note").classList.toggle("hidden", !(isIos && !standalone));
+}
+function signOut(announce) {
+  stopPlayback();
+  state.token = null;
+  state.account = null;
+  state.channels = [];
+  store.remove("token");
+  if (announce) toast("Signed out");
+  showLogin("");
+}
+function enterApp() {
+  show("main-view");
+  renderCategories();
+  refreshGuide(false);
+}
+
+/* ---------- settings ---------- */
+function applySettings() {
+  const root = document.documentElement;
+  const dark = settings.theme === "dark" ||
+    (settings.theme === "auto" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches);
+  root.dataset.theme = dark ? "dark" : "light";
+  root.style.setProperty("--accent", settings.accent);
+  document.body.classList.toggle("xlarge", !!settings.xlarge);
+  document.querySelector('meta[name="theme-color"]').setAttribute(
+    "content", dark ? "#0b0b10" : "#f2f2f7");
+  $("set-theme").value = settings.theme;
+  $("set-accent").value = settings.accent;
+  $("set-xlarge").checked = !!settings.xlarge;
+  $("set-proxy").checked = !!settings.alwaysProxy;
+}
+function renderAccount() {
+  const account = state.account;
+  $("account-line").textContent = account
+    ? "Signed in as " + (account.Username || state.username)
+    : "Signed in as " + state.username;
+  $("premium-line").textContent = account
+    ? (premiumActive(account)
+        ? "VIP active" + (account.Premium_Expires_on
+            ? " until " + account.Premium_Expires_on : "")
+        : "VIP is not active. Renew at viu.to.")
+    : "";
+}
+
+/* ---------- install prompt ---------- */
+let installPrompt = null;
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  installPrompt = event;
+  $("install-btn").classList.remove("hidden");
+  $("install-btn-2").classList.remove("hidden");
+});
+async function promptInstall() {
+  if (!installPrompt) return;
+  installPrompt.prompt();
+  await installPrompt.userChoice;
+  installPrompt = null;
+  $("install-btn").classList.add("hidden");
+  $("install-btn-2").classList.add("hidden");
+}
+
+/* ---------- wiring ---------- */
+function init() {
+  applySettings();
+  window.matchMedia("(prefers-color-scheme: dark)")
+    .addEventListener("change", applySettings);
+
+  $("login-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const btn = $("login-btn");
+    btn.disabled = true;
+    btn.textContent = "Signing in...";
+    $("login-error").classList.add("hidden");
+    try {
+      await login($("login-user").value.trim(), $("login-pass").value);
+      $("login-pass").value = "";
+      enterApp();
+    } catch (err) {
+      showLogin(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Sign In";
+    }
+  });
+  $("install-btn").addEventListener("click", promptInstall);
+  $("install-btn-2").addEventListener("click", promptInstall);
+
+  let searchTimer = null;
+  $("search").addEventListener("input", (event) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.search = event.target.value;
+      renderList();
+    }, 180);
+  });
+  $("refresh-btn").addEventListener("click", () => refreshGuide(true));
+  $("guide-btn").addEventListener("click", () => { renderGuide(); show("guide-view"); });
+  $("guide-back").addEventListener("click", () => show("main-view"));
+  $("settings-btn").addEventListener("click", () => { renderAccount(); show("settings-view"); });
+  $("settings-back").addEventListener("click", () => show("main-view"));
+  $("sign-out").addEventListener("click", () => signOut(true));
+
+  $("player-back").addEventListener("click", leavePlayer);
+  $("player-error-back").addEventListener("click", leavePlayer);
+  $("player-retry").addEventListener("click", () => {
+    if (state.current) playChannel(state.current);
+  });
+  $("player-fav").addEventListener("click", () => {
+    if (state.current) toggleFavorite(state.current);
+  });
+  $("player-last").addEventListener("click", () => {
+    const last = state.lastChannelId ? channelById(state.lastChannelId) : null;
+    if (last) playChannel(last);
+    else toast("No previous channel yet");
+  });
+  $("player-pip").addEventListener("click", async () => {
+    const video = $("video");
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else if (video.requestPictureInPicture) await video.requestPictureInPicture();
+      else if (video.webkitSetPresentationMode) video.webkitSetPresentationMode("picture-in-picture");
+      else toast("Picture in Picture is not available in this browser");
+    } catch (e) { toast("Picture in Picture could not start"); }
+  });
+  const video = $("video");
+  if (window.WebKitPlaybackTargetAvailabilityEvent) {
+    video.addEventListener("webkitplaybacktargetavailabilitychanged", (event) => {
+      $("player-airplay").classList.toggle("hidden", event.availability !== "available");
+    });
+  }
+  $("player-airplay").addEventListener("click", () => {
+    if (video.webkitShowPlaybackTargetPicker) video.webkitShowPlaybackTargetPicker();
+  });
+  $("player-audio").addEventListener("click", () => {
+    const overlay = $("audio-only");
+    const turningOn = overlay.classList.contains("hidden");
+    overlay.classList.toggle("hidden", !turningOn);
+    if (state.current && state.current.icon) $("audio-logo").src = state.current.icon;
+    $("player-audio").textContent = turningOn ? "Show Video" : "Audio Only";
+  });
+  $("player-sleep").addEventListener("change", (event) => {
+    const minutes = Number(event.target.value);
+    if (state.sleepTimer) clearTimeout(state.sleepTimer);
+    state.sleepTimer = null;
+    if (minutes > 0) {
+      state.sleepTimer = setTimeout(() => {
+        $("video").pause();
+        toast("Sleep timer finished");
+        clearSleepTimer();
+      }, minutes * 60000);
+      toast("Sleep timer set for " + minutes + " minutes");
+    }
+  });
+  $("player-external").addEventListener("change", async (event) => {
+    const choice = event.target.value;
+    event.target.value = "";
+    if (!choice || !state.streamUrl) return;
+    const url = state.streamUrl;
+    if (choice === "copy") {
+      try {
+        await navigator.clipboard.writeText(url);
+        toast("Stream URL copied");
+      } catch (e) { toast("Copy failed in this browser"); }
+    } else if (choice === "vlc") {
+      window.location.href = "vlc-x-callback://x-callback-url/stream?url=" +
+        encodeURIComponent(url);
+    } else if (choice === "infuse") {
+      window.location.href = "infuse://x-callback-url/play?url=" +
+        encodeURIComponent(url);
+    } else if (choice === "outplayer") {
+      window.location.href = "outplayer://" + url.replace(/^https?:\/\//, "");
+    }
+  });
+
+  $("set-theme").addEventListener("change", (e) => {
+    settings.theme = e.target.value; store.set("theme", settings.theme); applySettings();
+  });
+  $("set-accent").addEventListener("change", (e) => {
+    settings.accent = e.target.value; store.set("accent", settings.accent); applySettings();
+  });
+  $("set-xlarge").addEventListener("change", (e) => {
+    settings.xlarge = e.target.checked; store.set("xlarge", settings.xlarge); applySettings();
+  });
+  $("set-proxy").addEventListener("change", (e) => {
+    settings.alwaysProxy = e.target.checked;
+    store.set("always_proxy", settings.alwaysProxy);
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if ($("player-view").classList.contains("hidden")) return;
+    if (event.key === "Escape") leavePlayer();
+    if (event.key.toLowerCase() === "f" && $("video").requestFullscreen) {
+      $("video").requestFullscreen().catch(() => {});
+    }
+    if (event.key.toLowerCase() === "l") $("player-last").click();
+    if (event.key.toLowerCase() === "m") $("video").muted = !$("video").muted;
+  });
+
+  setInterval(() => {
+    if (!$("player-view").classList.contains("hidden")) updatePlayerInfo();
+  }, 30000);
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+
+  if (state.token) enterApp();
+  else showLogin("");
+}
+document.addEventListener("DOMContentLoaded", init);

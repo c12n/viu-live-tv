@@ -1,9 +1,9 @@
 # Viu Live TV
 
-**Live TV for Viu members, on every screen you own** | iPhone · iPad · Mac · Android · Android TV · Windows
+**Live TV for Viu members, on every screen you own** | iPhone · iPad · Mac · Android · Android TV · Windows · Web
 
 ![Latest release](https://img.shields.io/github/v/release/c12n/viu-live-tv?label=latest%20release)
-![Platforms](https://img.shields.io/badge/platforms-iOS%20%7C%20tvOS%20%7C%20macOS%20%7C%20Android%20%7C%20Windows-black)
+![Platforms](https://img.shields.io/badge/platforms-iOS%20%7C%20macOS%20%7C%20Android%20%7C%20Windows%20%7C%20Web%20PWA-black)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Made by](https://img.shields.io/badge/made%20by-c12n%20Apps-blue)
 
@@ -28,6 +28,7 @@ Grab the newest build for your platform from the **[latest release](https://gith
 | Android phone / tablet | `ViuLiveTV-Android-v*.apk` | Sideload the APK (universal build works everywhere) |
 | Android TV | `ViuLiveTV-AndroidTV-v*.apk` | Sideload the APK |
 | Windows | `ViuLiveTV-Windows-v*-x64.zip` | Unzip and run |
+| Web (PWA) | [viu.07051969.xyz](https://viu.07051969.xyz) | Open in any modern browser, then install: Share, then Add to Home Screen on iPhone and iPad, or the install button in Chrome and Edge |
 
 **Feather / AltStore / SideStore:** add this app's own source and updates arrive on their own:
 `https://raw.githubusercontent.com/c12n/viu-live-tv/main/altstore/source.json`
@@ -49,6 +50,7 @@ Grab the newest build for your platform from the **[latest release](https://gith
 | **Remind Me** | Get a notification when a programme starts (iPhone, iPad and Android). |
 | **Parental controls** | A 4-digit PIN, per-channel locks, Kids Mode that limits the app to kids channels, and a kids bedtime that locks the app until morning. |
 | **Readable by design** | Larger text options including an extra-large mode, language badges on every channel with a language filter, accent colors, and light and dark modes. |
+| **Web app (PWA)** | The iOS app in the browser at [viu.07051969.xyz](https://viu.07051969.xyz): sign in, favorites first, categories, search, timeline guide, Live Sports Now, jump back in, sleep timer, audio-only mode, Picture in Picture, AirPlay in Safari, external players, light and dark modes and extra-large text. Installable to the home screen, with an offline app shell. |
 | **Everywhere layouts** | iPad split view, TV interfaces built for the remote, keyboard shortcuts on Mac and Windows, and a remote shortcuts guide on TV. |
 
 ## Requirements
@@ -59,6 +61,7 @@ Grab the newest build for your platform from the **[latest release](https://gith
 | Mac | macOS 14.0 |
 | Android / Android TV | Android 8.0 |
 | Windows | Windows 10, 64-bit |
+| Web (PWA) | Any modern browser with HLS support (Safari, Chrome, Edge, Firefox) |
 
 Plus a Viu account with an active VIP subscription.
 
@@ -84,7 +87,8 @@ That is what profiles are for. Each profile keeps its own favorites, recents and
 | Status | Item |
 |---|---|
 | Shipped in 2.0.0 | Guide grid, profiles, custom groups, pinned favorites, sleep timer, track picker, auto-reconnect, kids bedtime, audio-only mode, Live Sports Now |
-| Next | On-device polish from tester feedback across all five platforms |
+| Shipped | Web app (PWA) at viu.07051969.xyz, installable from the browser |
+| Next | On-device polish from tester feedback across all platforms |
 | Exploring | Recording and catch-up, if the service ever exposes them to clients |
 
 ## How it talks to Viu
@@ -110,6 +114,7 @@ The session token lives in the Keychain on Apple platforms and in app-private st
 | macOS | SwiftUI, shares the iOS data layer | `macos/` |
 | Android + Windows | Flutter (one codebase) | `mobile/` |
 | Android TV | Flutter | `tv/` |
+| Web (PWA) | Vanilla HTML, CSS and JavaScript plus a small Python proxy server | `pwa/` |
 
 Every platform builds in GitHub Actions on each push; releases are assembled from those builds.
 
