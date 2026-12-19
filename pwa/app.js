@@ -187,7 +187,13 @@ async function api(path, options) {
   }
   return data;
 }
-const tokenQuery = () => "token=" + encodeURIComponent(state.token || "");
+const tokenQuery = () => ""; /* token travels in the X-Viu-Token header */
+async function ensureStreamHandle() {
+  if (state.streamHandle && state.streamHandleExp > Date.now() + 60000) return;
+  const data = await api("/proxy/stream-handle");
+  state.streamHandle = data.handle;
+  state.streamHandleExp = Date.now() + (data.ttl || 1800) * 1000;
+}
 
 async function login(user, password) {
   const data = await api("/proxy/authenticate", {
@@ -205,7 +211,7 @@ async function login(user, password) {
 }
 
 async function loadAccount() {
-  const data = await api("/proxy/account?" + tokenQuery());
+  const data = await api("/proxy/account");
   if (String(data.error) === "4") {
     const err = new Error("Your Viu session has expired. Sign in again.");
     err.expired = true;
@@ -223,12 +229,12 @@ function premiumActive(account) {
 
 async function loadChannels() {
   const gen = state.sessionGen;
-  const tags = await api("/proxy/tags?" + tokenQuery());
+  const tags = await api("/proxy/tags");
   if (gen !== state.sessionGen) return;
   state.tags = (Array.isArray(tags) ? tags : [])
     .filter((t) => t && t.parameter_name)
     .map((t) => ({ name: t.displayname || t.parameter_name, param: t.parameter_name }));
-  const all = await api("/proxy/epg?" + tokenQuery() + "&tag=ALL");
+  const all = await api("/proxy/epg?tag=ALL");
   if (gen !== state.sessionGen) return;
   if (!Array.isArray(all) || !all.length) throw new Error("The server returned an empty channel list.");
   const byId = new Map();
@@ -246,7 +252,7 @@ async function reconcileFavorites() {
   const gen = state.sessionGen;
   const favGen = state.favGen;
   try {
-    const server = await api("/proxy/epg?" + tokenQuery() + "&tag=FAVORITES");
+    const server = await api("/proxy/epg?tag=FAVORITES");
     if (gen !== state.sessionGen || favGen !== state.favGen) return;
     if (Array.isArray(server)) {
       const serverIds = new Set();
@@ -283,7 +289,7 @@ async function toggleFavorite(channel) {
   renderList();
   updatePlayerFav();
   try {
-    const data = await api("/proxy/favorite?" + tokenQuery() + "&action=" + (nowFavorite ? "save" : "remove"), {
+    const data = await api("/proxy/favorite?action=" + (nowFavorite ? "save" : "remove"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ stream_id: channel.id, title_id: 0, title_type: 0 })
@@ -589,7 +595,7 @@ function updatePlayerFav() {
 }
 function proxiedStream(url) {
   return "/proxy/stream?url=" + encodeURIComponent(url) +
-    "&t=" + encodeURIComponent(state.token || "");
+    "&t=" + encodeURIComponent(state.streamHandle || "");
 }
 function stopPlayback() {
   const video = $("video");
@@ -620,7 +626,13 @@ function attachStream(url, useProxy, attempt, seq) {
     showOverlayButtons();
     if (!useProxy) {
       $("player-loading-text").textContent = "Trying the stream proxy...";
-      attachStream(url, true, attempt, seq);
+      ensureStreamHandle().then(() => {
+        if (seq === state.playSeq) attachStream(url, true, attempt, seq);
+      }).catch(() => {
+        $("player-loading").classList.add("hidden");
+        $("player-error-text").textContent = "This channel could not be played right now.";
+        $("player-error").classList.remove("hidden");
+      });
     } else if (attempt < 3) {
       $("player-loading-text").textContent =
         "Reconnecting (" + (attempt + 1) + " of 3)...";
@@ -628,7 +640,7 @@ function attachStream(url, useProxy, attempt, seq) {
         if (!state.current || seq !== state.playSeq || state.sleepPaused) return;
         if (attempt === 1) {
           try {
-            const links = await api("/proxy/links/" + state.current.id + "?" + tokenQuery());
+            const links = await api("/proxy/links/" + state.current.id);
             const fresh = links.live_link || links.link || links.url || links.stream_url;
             if (fresh && seq === state.playSeq) {
               state.streamUrl = fresh;
@@ -724,7 +736,7 @@ async function playChannel(channel) {
   if (channel.icon) $("audio-logo").src = channel.icon;
   $("video").classList.remove("hidden");
   try {
-    const links = await api("/proxy/links/" + channel.id + "?" + tokenQuery());
+    const links = await api("/proxy/links/" + channel.id);
     if (seq !== state.playSeq) return; /* switched or left meanwhile */
     const url = links.live_link || links.link || links.url || links.stream_url;
     if (!url || (links.error && String(links.error) !== "0")) {
@@ -741,6 +753,8 @@ async function playChannel(channel) {
       }
     }
     const needsProxy = settings.alwaysProxy || url.startsWith("http://");
+    if (needsProxy) await ensureStreamHandle();
+    if (seq !== state.playSeq) return;
     attachStream(url, needsProxy, 0, seq);
   } catch (err) {
     if (seq !== state.playSeq) return;
@@ -900,6 +914,8 @@ function signOut(announce) {
   state.current = null;
   state.lastChannelId = null;
   state.streamUrl = null;
+  state.streamHandle = null;
+  state.streamHandleExp = 0;
   state.search = "";
   $("search").value = "";
   state.favorites = new Set();

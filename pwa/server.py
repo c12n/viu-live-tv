@@ -15,6 +15,8 @@ Copyright (c) 2026 c12n Apps | MIT License
 """
 
 import gzip
+import http.client
+import secrets
 import hashlib
 import ipaddress
 import json
@@ -50,6 +52,30 @@ MIME = {
 _cache = {}
 _cache_lock = threading.Lock()
 
+# Short-lived stream handles: rewritten playlist URLs carry an opaque
+# handle instead of the account token. Handles live only in memory.
+_handles = {}
+_handles_lock = threading.Lock()
+HANDLE_TTL = 1800
+
+
+def issue_handle(token):
+    handle = secrets.token_urlsafe(24)
+    with _handles_lock:
+        now = time.time()
+        for key in [k for k, exp in _handles.items() if exp < now]:
+            del _handles[key]
+        _handles[handle] = now + HANDLE_TTL
+    return handle, HANDLE_TTL
+
+
+def handle_ok(handle):
+    if not handle:
+        return False
+    with _handles_lock:
+        exp = _handles.get(handle)
+        return bool(exp and exp > time.time())
+
 
 def cache_get(key, ttl):
     with _cache_lock:
@@ -73,6 +99,96 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
             raise urllib.error.HTTPError(
                 newurl, 403, "redirect to non-public host blocked", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+BLOCKED_NETS = [ipaddress.ip_network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+    "169.254.0.0/16", "0.0.0.0/8", "100.64.0.0/10",
+    "192.0.0.0/24", "198.51.100.0/24", "203.0.113.0/24",
+    "198.18.0.0/15", "240.0.0.0/4", "255.255.255.255/32",
+    "::1/128", "::/128", "fc00::/7", "fe80::/10", "64:ff9b::/96",
+)]
+
+
+def resolve_public(url):
+    """Resolve once, validate every address, return (parts, [ips]).
+
+    The caller connects to one of these exact IPs, so a second DNS
+    lookup at connect time cannot rebind to an internal address."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None, []
+    if parts.port is not None and parts.port not in (80, 443, 8080, 8443):
+        return None, []
+    try:
+        infos = socket.getaddrinfo(parts.hostname, None)
+    except Exception:
+        return None, []
+    ips = []
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        if any(ip in net for net in BLOCKED_NETS if ip.version == net.version):
+            return None, []
+        if str(ip) not in ips:
+            ips.append(str(ip))
+    return (parts, ips) if ips else (None, [])
+
+
+def pinned_open(url, headers=None, timeout=30, max_redirects=5):
+    """GET url connecting only to pre-validated IPs (TLS SNI and cert
+    checks still use the hostname). Follows redirects manually,
+    re-validating and re-pinning every hop."""
+    current = url
+    for _hop in range(max_redirects + 1):
+        parts, ips = resolve_public(current)
+        if not parts:
+            raise ValueError("stream host blocked")
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        last_exc = None
+        resp = None
+        for ip in ips:
+            try:
+                raw = socket.create_connection((ip, port), timeout=timeout)
+                if parts.scheme == "https":
+                    ctx = ssl.create_default_context()
+                    raw = ctx.wrap_socket(raw, server_hostname=parts.hostname)
+                conn = http.client.HTTPConnection(parts.hostname, port,
+                                                  timeout=timeout)
+                conn.sock = raw
+                host_header = parts.hostname
+                if parts.port:
+                    host_header += ":" + str(parts.port)
+                conn.putrequest("GET", path, skip_host=True,
+                                skip_accept_encoding=True)
+                conn.putheader("Host", host_header)
+                conn.putheader("User-Agent", USER_AGENT)
+                conn.putheader("Accept-Encoding", "identity")
+                for key, value in (headers or {}).items():
+                    conn.putheader(key, value)
+                conn.endheaders()
+                resp = conn.getresponse()
+                break
+            except Exception as exc:
+                last_exc = exc
+                resp = None
+        if resp is None:
+            raise last_exc or ValueError("connect failed")
+        if resp.status in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location")
+            resp.read()
+            resp.close()
+            if not location:
+                raise ValueError("redirect without location")
+            current = urllib.parse.urljoin(current, location)
+            continue
+        return resp, current
+    raise ValueError("too many redirects")
 
 
 def fetch(url, method="GET", body=None, timeout=30):
@@ -112,31 +228,9 @@ def token_ok(token):
 
 
 def public_host(url):
-    """True when the URL is http(s) and resolves to a public address."""
-    try:
-        parts = urllib.parse.urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            return False
-        if parts.port is not None and parts.port not in (80, 443, 8080, 8443):
-            return False
-        infos = socket.getaddrinfo(parts.hostname, None)
-        blocked = [ipaddress.ip_network(cidr) for cidr in (
-            "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
-            "169.254.0.0/16", "0.0.0.0/8", "100.64.0.0/10",
-            "192.0.0.0/24", "198.51.100.0/24", "203.0.113.0/24",
-            "::1/128", "::/128", "fc00::/7", "fe80::/10", "64:ff9b::/96",
-            "198.18.0.0/15", "240.0.0.0/4", "255.255.255.255/32",
-        )]
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            mapped = getattr(ip, "ipv4_mapped", None)
-            if mapped is not None:
-                ip = mapped
-            if any(ip in net for net in blocked if ip.version == net.version):
-                return False
-        return True
-    except Exception:
-        return False
+    """True when the URL is http(s) and resolves only to public IPs."""
+    parts, ips = resolve_public(url)
+    return bool(parts and ips)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -262,6 +356,13 @@ class Handler(BaseHTTPRequestHandler):
                                + "/stream/favorite/"
                                + urllib.parse.quote(token, safe=""),
                                method="POST", body=self.read_body())
+            elif path == "/proxy/stream-handle":
+                token = q("token")
+                if not token_ok(token):
+                    self.send_json(401, {"error": "sign in required"})
+                else:
+                    handle, ttl = issue_handle(token)
+                    self.send_json(200, {"handle": handle, "ttl": ttl})
             elif path == "/proxy/stream":
                 directives = {k: query[k][0] for k in query
                               if k in ("_HLS_msn", "_HLS_part", "_HLS_skip")}
@@ -281,7 +382,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def proxy_stream(self, url, token, directives=None):
-        if not url or not token_ok(token):
+        # token here is the opaque stream handle, never the account token
+        if not url or not handle_ok(token):
             self.send_json(401, {"error": "sign in required"})
             return
         if not public_host(url):
@@ -290,27 +392,25 @@ class Handler(BaseHTTPRequestHandler):
         if directives:
             sep = "&" if "?" in url else "?"
             url = url + sep + urllib.parse.urlencode(directives)
-        req = urllib.request.Request(url)
-        req.add_header("User-Agent", USER_AGENT)
         range_header = self.headers.get("Range")
+        extra = {}
         if range_header and not urllib.parse.urlsplit(url).path.lower().endswith((".m3u8", ".m3u")):
-            req.add_header("Range", range_header)
-        opener = urllib.request.build_opener(_SafeRedirect)
+            extra["Range"] = range_header
         try:
-            resp = opener.open(req, timeout=30)
-        except urllib.error.HTTPError as exc:
-            self.send_json(exc.code, {"error": "stream fetch failed"})
+            resp, final_url = pinned_open(url, headers=extra, timeout=30)
+        except ValueError:
+            self.send_json(403, {"error": "stream host blocked"})
             return
         except Exception as exc:
             self.send_json(502, {"error": "stream fetch failed",
                                  "message": str(exc)[:200]})
             return
-        if not public_host(resp.geturl()):
+        if resp.status >= 400:
+            status = resp.status
             resp.close()
-            self.send_json(403, {"error": "stream host blocked"})
+            self.send_json(status, {"error": "stream fetch failed"})
             return
-        final_url = resp.geturl()
-        content_type = resp.headers.get_content_type() or ""
+        content_type = (resp.headers.get_content_type() or "").lower()
         path_lower = urllib.parse.urlsplit(final_url).path.lower()
         is_playlist = (
             "mpegurl" in content_type
