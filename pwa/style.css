@@ -28,7 +28,7 @@
   color-scheme: light;
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; }
+html, body { margin: 0; padding: 0; overflow-x: hidden; max-width: 100%; }
 body {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
     Roboto, Helvetica, Arial, sans-serif;
@@ -117,7 +117,7 @@ button { cursor: pointer; }
   border-radius: 999px; padding: 0.45em 1.05em; white-space: nowrap;
 }
 .cat-chip.active { background: var(--accent); color: #fff; border-color: transparent; font-weight: 600; }
-#content { flex: 1; overflow-y: auto; padding: 0.6rem 1rem 2.5rem; }
+#content { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 0.6rem 1rem 2.5rem; }
 .status {
   border-radius: var(--radius); padding: 1rem; margin: 0.6rem 0;
   background: var(--row); border: 1px solid var(--glass-border);
@@ -125,13 +125,15 @@ button { cursor: pointer; }
 .section-title { font-size: 1.15rem; margin: 1.2rem 0 0.6rem; }
 .rail { display: flex; gap: 0.8rem; overflow-x: auto; padding-bottom: 0.4rem; scrollbar-width: none; }
 .rail::-webkit-scrollbar { display: none; }
-.rail-card {
+.rail-card { overflow: hidden;
   flex: 0 0 210px; background: var(--row); border: 1px solid var(--glass-border);
   border-radius: var(--radius); padding: 0.9rem; text-align: left;
 }
 .rail-card:hover { background: var(--row-hover); }
 .rail-card img { width: 46px; height: 46px; object-fit: contain; border-radius: 10px; background: rgba(127,127,127,0.12); }
-.rail-card .name { font-weight: 650; margin-top: 0.5rem; }
+.rail-card .name { font-weight: 650; margin-top: 0.5rem; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow-wrap: anywhere; }
 .rail-card .now { color: var(--muted); font-size: 0.88em; margin-top: 0.2rem;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .live-badge {
@@ -143,17 +145,17 @@ button { cursor: pointer; }
 .channel-row {
   display: flex; align-items: center; gap: 1rem; width: 100%; text-align: left;
   background: var(--row); border: 1px solid var(--glass-border);
-  border-radius: var(--radius); padding: 0.75rem 1rem;
+  border-radius: var(--radius); padding: 0.75rem 1rem; overflow: hidden;
 }
 .channel-row:hover { background: var(--row-hover); }
 .channel-row img.logo {
   width: 58px; height: 58px; object-fit: contain; border-radius: 12px;
   background: rgba(127,127,127,0.12); flex: 0 0 auto;
 }
-.channel-main { flex: 1; min-width: 0; }
-.channel-name { font-weight: 650; font-size: 1.05em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.channel-now { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 0.15rem; }
-.channel-next { color: var(--muted); font-size: 0.88em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.channel-main { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.channel-name { display: block; font-weight: 650; font-size: 1.05em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.channel-now { display: block; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 0.15rem; }
+.channel-next { display: block; color: var(--muted); font-size: 0.88em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .progress { height: 5px; border-radius: 99px; background: rgba(127,127,127,0.25); margin-top: 0.5rem; overflow: hidden; }
 .progress > div { height: 100%; background: var(--accent); border-radius: 99px; }
 .ends { color: var(--muted); font-size: 0.85em; white-space: nowrap; }
@@ -164,6 +166,7 @@ button { cursor: pointer; }
 .fav-btn.on { color: var(--accent); }
 .empty { text-align: center; color: var(--muted); padding: 3rem 1rem; }
 .jump-card {
+  overflow: hidden;
   display: flex; align-items: center; gap: 1rem; width: 100%; max-width: 980px;
   margin: 0.4rem auto 0; text-align: left; border-radius: var(--radius);
   padding: 0.9rem 1rem; border: 1px solid var(--glass-border);
@@ -279,3 +282,7 @@ button { cursor: pointer; }
   #channel-list { grid-template-columns: 1fr 1fr; max-width: 1400px; }
   .jump-card { max-width: 1400px; }
 }
+
+img { max-width: 100%; }
+#jump-back, #sports-rail { max-width: 100%; overflow: hidden; }
+.section-title { overflow-wrap: anywhere; }
