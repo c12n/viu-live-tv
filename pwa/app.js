@@ -625,24 +625,57 @@ async function playChannel(channel) {
     $("player-error").classList.remove("hidden");
   }
 }
+/* Full screen across engines: Chromium (Android, Android TV, desktop),
+   Gecko (Firefox desktop and Android) and WebKit (Safari iOS and macOS,
+   older Android WebViews). iPhone Safari has no element full screen, so
+   it falls back to the video element's own full screen. */
+function fullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement ||
+    document.mozFullScreenElement || document.msFullscreenElement || null;
+}
 async function toggleFullscreen() {
   const video = $("video");
+  const stage = $("player-stage");
   try {
-    if (document.fullscreenElement) {
-      await document.exitFullscreen();
-    } else if ($("player-stage").requestFullscreen) {
-      await $("player-stage").requestFullscreen();
+    if (fullscreenElement()) {
+      const exit = document.exitFullscreen || document.webkitExitFullscreen ||
+        document.mozCancelFullScreen || document.msExitFullscreen;
+      if (exit) await exit.call(document);
+      if (screen.orientation && screen.orientation.unlock) {
+        try { screen.orientation.unlock(); } catch (e) {}
+      }
+      return;
+    }
+    const request = stage.requestFullscreen || stage.webkitRequestFullscreen ||
+      stage.mozRequestFullScreen || stage.msRequestFullscreen;
+    if (request) {
+      const result = request.call(stage);
+      if (result && result.catch) await result;
     } else if (video.webkitEnterFullscreen) {
       video.webkitEnterFullscreen();
+      return;
     } else if (video.requestFullscreen) {
       await video.requestFullscreen();
     } else {
       toast("Full screen is not available in this browser");
+      return;
+    }
+    /* Phones: rotate to landscape with the video where allowed. */
+    if (screen.orientation && screen.orientation.lock) {
+      screen.orientation.lock("landscape").catch(() => {});
     }
   } catch (e) {
     if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
     else toast("Full screen could not start");
   }
+}
+function syncFullscreenButton() {
+  const active = !!fullscreenElement();
+  const btn = $("player-fullscreen");
+  btn.setAttribute("aria-label", active ? "Exit full screen" : "Full screen");
+  btn.title = active ? "Exit full screen" : "Full screen";
+  const chip = $("player-fullscreen-chip");
+  if (chip) chip.textContent = active ? "Exit Full Screen" : "Full Screen";
 }
 function leavePlayer() {
   stopPlayback();
@@ -775,6 +808,12 @@ function init() {
   $("sign-out").addEventListener("click", () => signOut(true));
 
   $("player-fullscreen").addEventListener("click", toggleFullscreen);
+  $("player-fullscreen-chip").addEventListener("click", toggleFullscreen);
+  $("video").addEventListener("dblclick", toggleFullscreen);
+  for (const eventName of ["fullscreenchange", "webkitfullscreenchange",
+      "mozfullscreenchange", "MSFullscreenChange"]) {
+    document.addEventListener(eventName, syncFullscreenButton);
+  }
   $("player-back").addEventListener("click", leavePlayer);
   $("player-error-back").addEventListener("click", leavePlayer);
   $("player-retry").addEventListener("click", () => {

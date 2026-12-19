@@ -1,10 +1,10 @@
 /* Viu Live TV PWA service worker: offline app shell, network for data. */
-const CACHE = "viu-live-tv-v3";
+const CACHE = "viu-live-tv-v4";
 const SHELL = [
   "/",
   "/index.html",
-  "/style.css?v=2",
-  "/app.js?v=2",
+  "/style.css?v=3",
+  "/app.js?v=3",
   "/manifest.webmanifest",
   "/vendor/hls.min.js",
   "/icons/icon-192.png",
